@@ -1,6 +1,3 @@
-# ----------------------------------------------
-# Denoiser for mHCv2 Accelerated Version 2
-# ----------------------------------------------
 import torch
 import torch.nn as nn
 from model_jit_mhcv2_acv2 import JiT_models

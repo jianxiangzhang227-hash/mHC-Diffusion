@@ -1,17 +1,4 @@
-__pycache__/
-*.pth
-*.bin
-*.checkpoint
-output*/
-data/
-.vscode/
-src/
- fid_stats/
-fid_stats/
-__pycache__/
-*.pth
-*.bin
-*.checkpoint
-output*/
-data/
-.vscode/
+*.tar.gz
+output_*/
+*.npz
+*.jpg

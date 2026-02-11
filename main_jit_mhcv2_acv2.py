@@ -1,7 +1,5 @@
-# ----------------------------------------------
-# Main training script for mHCv2 Accelerated Version 2
-# 使用与基线版本相同的命令行参数
-# ----------------------------------------------
+# 这个代码是用来跑jit的原始模型，没有加mhc，model_jit_zjx_mhc是加了mhc的代码
+# acv2 version: Accelerated Version 2 with tensor dimension optimizations
 import argparse
 import datetime
 import numpy as np
@@ -24,11 +22,11 @@ from engine_jit import train_one_epoch, evaluate
 from denoiser_mhcv2_acv2 import Denoiser
 import zipfile
 import io
-from PIL import Image
-from torch.utils.data import Dataset
+from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
+from torch.utils.data import Dataset # 你的代码片段里有这个
 
 def get_args_parser():
-    parser = argparse.ArgumentParser('JiT with mHC (Accelerated v2)', add_help=False)
+    parser = argparse.ArgumentParser('JiT', add_help=False)
 
     # architecture
     parser.add_argument('--model', default='JiT-B/16', type=str, metavar='MODEL',
@@ -117,10 +115,8 @@ def get_args_parser():
                         help='URL used to set up distributed training')
 
     return parser
-
 class ZipDataset(Dataset):
-    def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', 
-                 label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
+    def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
         self.image_path = image_path
         self.transforms = transform
         self.zip_handle = None
@@ -204,8 +200,7 @@ def main(args):
     torch._dynamo.config.cache_size_limit = 128
     torch._dynamo.config.optimize_ddp = False
 
-    # Create denoiser with mHC
-    print("Creating model with mHC (Accelerated v2)...")
+    # Create denoiser
     model = Denoiser(args)
 
     print("Model =", model)
@@ -250,7 +245,7 @@ def main(args):
     else:
         model_without_ddp.ema_params1 = copy.deepcopy(list(model_without_ddp.parameters()))
         model_without_ddp.ema_params2 = copy.deepcopy(list(model_without_ddp.parameters()))
-        print("Training from scratch with mHC")
+        print("Training from scratch")
 
     # Evaluate generation
     if args.evaluate_gen:

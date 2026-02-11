@@ -1,3 +1,4 @@
+# 这个代码是用来跑jit的原始模型，没有加mhc
 import argparse
 import datetime
 import numpy as np
@@ -18,7 +19,10 @@ import copy
 from engine_jit import train_one_epoch, evaluate
 
 from denoiser import Denoiser
-
+import zipfile
+import io
+from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
+from torch.utils.data import Dataset # 你的代码片段里有这个
 
 def get_args_parser():
     parser = argparse.ArgumentParser('JiT', add_help=False)
@@ -110,7 +114,31 @@ def get_args_parser():
                         help='URL used to set up distributed training')
 
     return parser
+class ZipDataset(Dataset):
+    def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
+        self.image_path = image_path
+        self.transforms = transform
+        self.zip_handle = None
+        with open(label_path,'r') as f:
+            self.txtlines = f.readlines()
+    
+    def __len__(self):
+        return len(self.txtlines)
+      
+    def __getitem__(self, idx):
+        line = self.txtlines[idx]
+        name,label = line.split()
+        label = int(label)
 
+        if self.zip_handle is None:
+            self.zip_handle = zipfile.ZipFile(self.image_path,'r')
+        image = Image.open(io.BytesIO(self.zip_handle.read(name)))
+        image = image.convert('RGB')
+
+        if self.transforms is not None:
+            image = self.transforms(image)
+            
+        return image, label
 
 def main(args):
     misc.init_distributed_mode(args)
@@ -143,7 +171,16 @@ def main(args):
         transforms.PILToTensor()
     ])
 
-    dataset_train = datasets.ImageFolder(os.path.join(args.data_path, 'train'), transform=transform_train)
+    zip_file_path = '/blob/hwq/data/imagenet/train.zip' 
+    map_file_path = '/blob/hwq/data/imagenet/train_map.txt'
+
+    print(f"Loading ZipDataset from {zip_file_path}...")
+    
+    dataset_train = ZipDataset(
+        image_path=zip_file_path, 
+        label_path=map_file_path, 
+        transform=transform_train
+    )
     print(dataset_train)
 
     sampler_train = torch.utils.data.DistributedSampler(

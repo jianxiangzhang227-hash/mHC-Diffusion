@@ -257,10 +257,13 @@ def save_model(args, model_without_ddp, optimizer, epoch, epoch_name=None):
         epoch_name = str(epoch)
     output_dir = Path(args.output_dir)
     checkpoint_path = output_dir / ('checkpoint-%s.pth' % epoch_name)
-
+    if isinstance(optimizer, list):
+        optimizer_state = [opt.state_dict() for opt in optimizer]
+    else:
+        optimizer_state = optimizer.state_dict()
     to_save = {
         'model': model_without_ddp.state_dict(),
-        'optimizer': optimizer.state_dict(),
+        'optimizer': optimizer_state,
         'epoch': epoch,
         'args': args,
     }
