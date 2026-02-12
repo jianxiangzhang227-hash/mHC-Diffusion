@@ -1,0 +1,102 @@
+{
+  "os":  "Linux-6.8.0-1044-azure-x86_64-with-glibc2.35",
+  "python":  "CPython 3.10.19",
+  "startedAt":  "2026-02-12T07:11:31.995573Z",
+  "args":  [
+    "--model",
+    "JiT-B/32",
+    "--proj_dropout",
+    "0.0",
+    "--P_mean",
+    "-0.8",
+    "--P_std",
+    "0.8",
+    "--img_size",
+    "256",
+    "--noise_scale",
+    "1.0",
+    "--batch_size",
+    "128",
+    "--blr",
+    "5e-5",
+    "--epochs",
+    "600",
+    "--warmup_epochs",
+    "5",
+    "--gen_bsz",
+    "128",
+    "--num_images",
+    "50000",
+    "--cfg",
+    "2.9",
+    "--interval_min",
+    "0.1",
+    "--interval_max",
+    "1.0",
+    "--output_dir",
+    "./output_jit_b32_256_muonv2",
+    "--resume",
+    "./output_jit_b32_256_muonv2",
+    "--online_eval",
+    "--use_muon",
+    "--use_wandb",
+    "--wandb_project",
+    "jit_b32_256_muonv2"
+  ],
+  "program":  "/home/aiscuser/jit_mhc/main_jit_muonv2.py",
+  "codePath":  "main_jit_muonv2.py",
+  "codePathLocal":  "main_jit_muonv2.py",
+  "git":  {
+    "remote":  "https://github.com/jianxiangzhang227-hash/jit_mhc.git",
+    "commit":  "524c9af81180fceb4852169e29b32836e29cb2ae"
+  },
+  "email":  "lirui9925@gmail.com",
+  "root":  "/home/aiscuser/jit_mhc",
+  "host":  "node-0",
+  "executable":  "/home/aiscuser/.conda/envs/jit/bin/python",
+  "cpu_count":  96,
+  "cpu_count_logical":  96,
+  "gpu":  "NVIDIA A100 80GB PCIe",
+  "gpu_count":  4,
+  "disk":  {
+    "/":  {
+      "total":  "3778795143168",
+      "used":  "384911581184"
+    }
+  },
+  "memory":  {
+    "total":  "929976573952"
+  },
+  "gpu_nvidia":  [
+    {
+      "name":  "NVIDIA A100 80GB PCIe",
+      "memoryTotal":  "85899345920",
+      "cudaCores":  6912,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-3b13bd5c-82d1-7561-aa20-c9a7bd1f27c2"
+    },
+    {
+      "name":  "NVIDIA A100 80GB PCIe",
+      "memoryTotal":  "85899345920",
+      "cudaCores":  6912,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-5d8f548a-50f2-bf67-b81b-ddf0a669acbf"
+    },
+    {
+      "name":  "NVIDIA A100 80GB PCIe",
+      "memoryTotal":  "85899345920",
+      "cudaCores":  6912,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-212adbf4-0bfa-76e1-8e1f-78df621f005d"
+    },
+    {
+      "name":  "NVIDIA A100 80GB PCIe",
+      "memoryTotal":  "85899345920",
+      "cudaCores":  6912,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-71f7ad93-5d34-9b58-6c6a-3e3a7ec57bc4"
+    }
+  ],
+  "cudaVersion":  "12.8",
+  "writerId":  "umpd6630i9e8r0ggag7gh0diksxijnn6"
+}

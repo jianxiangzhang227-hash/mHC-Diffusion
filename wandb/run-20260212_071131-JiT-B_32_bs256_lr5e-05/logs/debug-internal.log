@@ -1,0 +1,6 @@
+{"time":"2026-02-12T07:11:32.271478211Z","level":"INFO","msg":"stream: starting","core version":"0.24.1"}
+{"time":"2026-02-12T07:11:32.482540687Z","level":"INFO","msg":"stream: created new stream","id":"JiT-B_32_bs256_lr5e-05"}
+{"time":"2026-02-12T07:11:32.482711518Z","level":"INFO","msg":"handler: started","stream_id":"JiT-B_32_bs256_lr5e-05"}
+{"time":"2026-02-12T07:11:32.482940426Z","level":"INFO","msg":"stream: started","id":"JiT-B_32_bs256_lr5e-05"}
+{"time":"2026-02-12T07:11:32.483040704Z","level":"INFO","msg":"sender: started","stream_id":"JiT-B_32_bs256_lr5e-05"}
+{"time":"2026-02-12T07:11:32.483048784Z","level":"INFO","msg":"writer: started","stream_id":"JiT-B_32_bs256_lr5e-05"}

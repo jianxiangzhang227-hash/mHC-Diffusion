@@ -833,3 +833,4 @@ H_post_logits: [1, S]     # 零初始化
 - **SiT基础**: https://github.com/willisma/SiT
 - **Lightning-DiT**: https://github.com/hustvl/LightningDiT
 
+(jit) aiscuser@node-0:~/jit_mhc$ CUDA_VISIBLE_DEVICES=2,3 torchrun --nproc_per_node=2 --nnodes=1 --node_rank=0 --master_port=29522 main_jit_mhcv2_acv2.py --model JiT-B/32 --proj_dropout 0.0 --P_mean -0.8 --P_std 0.8 --img_size 256 --noise_scale 1.0 --batch_size 128 --blr 5e-5 --epochs 600 --warmup_epochs 5 --gen_bsz 128 --num_images 50000 --cfg 2.9 --interval_min 0.1 --interval_max 1.0 --output_dir ./output_jit_b32_256_mhcv2_acv2 --resume ./output_jit_b32_256_mhcv2_acv2  --online_eval

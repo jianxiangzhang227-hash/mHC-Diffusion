@@ -1,0 +1,96 @@
+[07:11:32.975988] Initialized W&B run: JiT-B/32_bs256_lr5e-05
+[07:11:32.978457] Loading ZipDataset from /blob/hwq/data/imagenet/train.zip...
+[07:11:33.104295] <__main__.ZipDataset object at 0x7db6ee68d6c0>
+[07:11:33.105129] Sampler_train = <torch.utils.data.distributed.DistributedSampler object at 0x7db6ee68d7e0>
+[07:11:34.508355] Model = Denoiser(
+  (net): JiT(
+    (t_embedder): TimestepEmbedder(
+      (mlp): Sequential(
+        (0): Linear(in_features=256, out_features=768, bias=True)
+        (1): SiLU()
+        (2): Linear(in_features=768, out_features=768, bias=True)
+      )
+    )
+    (y_embedder): LabelEmbedder(
+      (embedding_table): Embedding(1001, 768)
+    )
+    (x_embedder): BottleneckPatchEmbed(
+      (proj1): Conv2d(3, 128, kernel_size=(32, 32), stride=(32, 32), bias=False)
+      (proj2): Conv2d(128, 768, kernel_size=(1, 1), stride=(1, 1))
+    )
+    (feat_rope): VisionRotaryEmbeddingFast()
+    (feat_rope_incontext): VisionRotaryEmbeddingFast()
+    (blocks): ModuleList(
+      (0-11): 12 x JiTBlock(
+        (norm1): RMSNorm()
+        (attn): Attention(
+          (q_norm): RMSNorm()
+          (k_norm): RMSNorm()
+          (qkv): Linear(in_features=768, out_features=2304, bias=True)
+          (attn_drop): Dropout(p=0.0, inplace=False)
+          (proj): Linear(in_features=768, out_features=768, bias=True)
+          (proj_drop): Dropout(p=0.0, inplace=False)
+        )
+        (norm2): RMSNorm()
+        (mlp): SwiGLUFFN(
+          (w12): Linear(in_features=768, out_features=4096, bias=True)
+          (w3): Linear(in_features=2048, out_features=768, bias=True)
+          (ffn_dropout): Dropout(p=0.0, inplace=False)
+        )
+        (adaLN_modulation): Sequential(
+          (0): SiLU()
+          (1): Linear(in_features=768, out_features=4608, bias=True)
+        )
+      )
+    )
+    (final_layer): FinalLayer(
+      (norm_final): RMSNorm()
+      (linear): Linear(in_features=768, out_features=3072, bias=True)
+      (adaLN_modulation): Sequential(
+        (0): SiLU()
+        (1): Linear(in_features=768, out_features=1536, bias=True)
+      )
+    )
+  )
+)
+[07:11:34.511124] Number of trainable parameters: 133.190400M
+[07:11:34.576295] Base lr: 5.00e-05
+[07:11:34.577909] Actual lr: 5.00e-05
+[07:11:34.578780] Effective batch size: 256
+[07:11:34.594274] Using Muon + AdamW mixed optimizer
+[07:11:34.595388] Muon: 68 matrix params, AdamW: 114 other params
+[07:11:34.596357] [Muon (
+Parameter Group 0
+    lr: 0.02
+    momentum: 0.95
+    weight_decay: 0
+), AdamW (
+Parameter Group 0
+    amsgrad: False
+    betas: (0.9, 0.95)
+    capturable: False
+    differentiable: False
+    eps: 1e-08
+    foreach: None
+    fused: None
+    lr: 5e-05
+    maximize: False
+    weight_decay: 0.0
+)]
+/home/aiscuser/jit_mhc/main_jit_muonv2.py:308: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  checkpoint = torch.load(checkpoint_path, map_location='cpu')
+[07:11:35.601514] Resumed checkpoint from ./output_jit_b32_256_muonv2
+[07:11:35.666742] Loaded optimizer list state (Muon + AdamW)!
+[07:11:35.668144] Start training for 600 epochs
+[07:11:35.671214] log_dir: ./output_jit_b32_256_muonv2
+[07:12:01.565582] Epoch: [51]  [   0/5004]  eta: 1 day, 11:59:28  lr: 0.000050  loss: 0.0858 (0.0858)  time: 25.8929  data: 12.4893  max mem: 8414
+[07:12:05.803469] Epoch: [51]  [  20/5004]  eta: 1:59:10  lr: 0.000050  loss: 0.0813 (0.0820)  time: 0.2118  data: 0.0002  max mem: 8935
+[07:12:10.028361] Epoch: [51]  [  40/5004]  eta: 1:09:19  lr: 0.000050  loss: 0.0767 (0.0797)  time: 0.2111  data: 0.0003  max mem: 8935
+[07:12:14.282756] Epoch: [51]  [  60/5004]  eta: 0:52:08  lr: 0.000050  loss: 0.0776 (0.0791)  time: 0.2126  data: 0.0003  max mem: 8935
+[07:12:18.573647] Epoch: [51]  [  80/5004]  eta: 0:43:27  lr: 0.000050  loss: 0.0789 (0.0791)  time: 0.2145  data: 0.0003  max mem: 8935
+[07:12:22.861854] Epoch: [51]  [ 100/5004]  eta: 0:38:10  lr: 0.000050  loss: 0.0753 (0.0785)  time: 0.2143  data: 0.0003  max mem: 8935
+[07:12:27.103915] Epoch: [51]  [ 120/5004]  eta: 0:34:35  lr: 0.000050  loss: 0.0773 (0.0785)  time: 0.2120  data: 0.0003  max mem: 8935
+[07:12:31.344348] Epoch: [51]  [ 140/5004]  eta: 0:32:00  lr: 0.000050  loss: 0.0779 (0.0785)  time: 0.2119  data: 0.0003  max mem: 8935
+[07:12:35.623118] Epoch: [51]  [ 160/5004]  eta: 0:30:03  lr: 0.000050  loss: 0.0758 (0.0783)  time: 0.2138  data: 0.0003  max mem: 8935
+[07:12:39.833716] Epoch: [51]  [ 180/5004]  eta: 0:28:29  lr: 0.000050  loss: 0.0800 (0.0785)  time: 0.2104  data: 0.0003  max mem: 8935
+[07:12:44.330604] Epoch: [51]  [ 200/5004]  eta: 0:27:20  lr: 0.000050  loss: 0.0775 (0.0784)  time: 0.2247  data: 0.0003  max mem: 8935
