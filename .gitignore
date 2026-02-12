@@ -4,3 +4,4 @@ output_*/
 *.jpg
 __pycache__/
 *.pyc
+wandb/
