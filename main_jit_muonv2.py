@@ -189,21 +189,18 @@ def main(args):
     global_rank = misc.get_rank()
 
     # Initialize wandb (only on main process)
-    wandb_run = None
-    if args.use_wandb and WANDB_AVAILABLE and global_rank == 0:
+    if global_rank == 0 and args.use_wandb:
         # Generate run name if not provided
         if args.wandb_run_name is None:
             args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}_lr{args.lr if args.lr else args.blr}"
         
-        wandb_run = wandb.init(
+        wandb.init(
             project=args.wandb_project,
             entity=args.wandb_entity,
             name=args.wandb_run_name,
             config=vars(args),
-            resume="allow",
-            id=args.wandb_run_name.replace('/', '_') if args.resume else None
+            dir=args.output_dir
         )
-        print(f"Initialized W&B run: {wandb_run.name}")
 
     # Set up TensorBoard logging (only on main process)
     if global_rank == 0 and args.output_dir is not None:
@@ -255,7 +252,7 @@ def main(args):
     print("Number of trainable parameters: {:.6f}M".format(n_params / 1e6))
 
     # Log model info to wandb
-    if wandb_run is not None:
+    if wandb.run is not None:
         wandb.config.update({"n_params_millions": n_params / 1e6}, allow_val_change=True)
 
     model.to(device)
@@ -345,7 +342,7 @@ def main(args):
             torch.manual_seed(seed)
             with torch.no_grad():
                 evaluate(model_without_ddp, args, 0, batch_size=args.gen_bsz, 
-                        log_writer=log_writer, wandb_run=wandb_run)
+                        log_writer=log_writer)
         return
 
     # Training loop
@@ -356,7 +353,7 @@ def main(args):
             data_loader_train.sampler.set_epoch(epoch)
 
         train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, 
-                       log_writer=log_writer, wandb_run=wandb_run, args=args)
+                       log_writer=log_writer, args=args)
 
         # Save checkpoint periodically
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
@@ -369,16 +366,16 @@ def main(args):
             )
             
             # Save checkpoint as wandb artifact
-            if args.wandb_log_model and wandb_run is not None and global_rank == 0:
+            if args.wandb_log_model and wandb.run is not None and global_rank == 0:
                 artifact = wandb.Artifact(
-                    name=f"model-{wandb_run.id}",
+                    name=f"model-{wandb.run.id}",
                     type="model",
                     description=f"Model checkpoint at epoch {epoch}"
                 )
                 checkpoint_file = os.path.join(args.output_dir, "checkpoint-last.pth")
                 if os.path.exists(checkpoint_file):
                     artifact.add_file(checkpoint_file)
-                    wandb_run.log_artifact(artifact)
+                    wandb.log_artifact(artifact)
 
         if epoch % 100 == 0 and epoch > 0:
             misc.save_model(
@@ -393,7 +390,7 @@ def main(args):
             torch.cuda.empty_cache()
             with torch.no_grad():
                 evaluate(model_without_ddp, args, epoch, batch_size=args.gen_bsz, 
-                        log_writer=log_writer, wandb_run=wandb_run)
+                        log_writer=log_writer)
             torch.cuda.empty_cache()
 
         if misc.is_main_process():
@@ -405,9 +402,9 @@ def main(args):
     print('Training time:', total_time_str)
     
     # Log final training time to wandb
-    if wandb_run is not None:
+    if wandb.run is not None:
         wandb.log({"total_training_time_seconds": int(total_time)})
-        wandb_run.finish()
+        wandb.finish()
 
 
 if __name__ == '__main__':

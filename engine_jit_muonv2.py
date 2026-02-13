@@ -21,7 +21,7 @@ except ImportError:
 
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, 
-                    log_writer=None, wandb_run=None, args=None):
+                    log_writer=None, args=None):
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
@@ -96,23 +96,23 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             log_writer.add_scalar('lr', lr, epoch_1000x)
         
         # Log to W&B
-        if wandb_run is not None and WANDB_AVAILABLE and data_iter_step % args.log_freq == 0:
+        if wandb.run is not None and data_iter_step % args.log_freq == 0:
             wandb_log_dict = {
-                'train/loss': loss_value_reduce,
-                'train/lr': lr,
-                'train/epoch': epoch,
-                'train/step': global_step
+                'train_loss': loss_value_reduce,
+                'lr': lr,
+                'epoch': epoch,
+                'step': data_iter_step + epoch * len(data_loader)
             }
             
             # Log separate learning rates for Muon + AdamW
             if isinstance(optimizer, list):
-                wandb_log_dict['train/muon_lr'] = optimizer[0].param_groups[0]["lr"]
-                wandb_log_dict['train/adamw_lr'] = optimizer[1].param_groups[0]["lr"]
+                wandb_log_dict['train_muon_lr'] = optimizer[0].param_groups[0]["lr"]
+                wandb_log_dict['train_adamw_lr'] = optimizer[1].param_groups[0]["lr"]
             
-            wandb.log(wandb_log_dict, step=global_step)
+            wandb.log(wandb_log_dict)
 
 
-def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wandb_run=None):
+def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
 
     model_without_ddp.eval()
     world_size = misc.get_world_size()
@@ -178,7 +178,7 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
             cv2.imwrite(os.path.join(save_folder, '{}.png'.format(str(img_id).zfill(5))), gen_img)
             
             # Collect samples for wandb logging (only from rank 0)
-            if wandb_run is not None and WANDB_AVAILABLE and local_rank == 0 and len(sample_images) < max_samples_to_log:
+            if wandb.run is not None and local_rank == 0 and len(sample_images) < max_samples_to_log:
                 # Convert BGR to RGB for wandb
                 gen_img_rgb = gen_img[:, :, ::-1].copy()
                 sample_images.append(gen_img_rgb)
@@ -191,11 +191,7 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
     model_without_ddp.load_state_dict(model_state_dict)
 
     # compute FID and IS
-    metrics_computed = False
-    fid = None
-    inception_score = None
-    
-    if log_writer is not None or wandb_run is not None:
+    if log_writer is not None:
         if args.img_size == 256:
             fid_statistics_file = 'fid_stats/jit_in256_stats.npz'
         elif args.img_size == 512:
@@ -217,35 +213,20 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
             )
             fid = metrics_dict['frechet_inception_distance']
             inception_score = metrics_dict['inception_score_mean']
-            metrics_computed = True
-            print("FID: {:.4f}, Inception Score: {:.4f}".format(fid, inception_score))
-        except Exception as e:
-            print(f"Warning: Failed to compute FID/IS metrics: {e}")
-        
-        # Log to TensorBoard
-        if log_writer is not None and metrics_computed:
             postfix = "_cfg{}_res{}".format(model_without_ddp.cfg_scale, args.img_size)
             log_writer.add_scalar('fid{}'.format(postfix), fid, epoch)
             log_writer.add_scalar('is{}'.format(postfix), inception_score, epoch)
-        
-        # Log to W&B
-        if wandb_run is not None and WANDB_AVAILABLE and local_rank == 0:
-            wandb_log_dict = {
-                'eval/epoch': epoch,
-            }
+            print("FID: {:.4f}, Inception Score: {:.4f}".format(fid, inception_score))
             
-            if metrics_computed:
-                wandb_log_dict['eval/fid'] = fid
-                wandb_log_dict['eval/inception_score'] = inception_score
-            
-            # Log sample images
-            if args.wandb_log_images and len(sample_images) > 0:
-                wandb_images = []
-                for img, label in zip(sample_images, sample_labels):
-                    wandb_images.append(wandb.Image(img, caption=f"Class {label}"))
-                wandb_log_dict['eval/generated_samples'] = wandb_images
-            
-            wandb.log(wandb_log_dict, step=epoch)
+            # Log to W&B
+            if wandb.run is not None:
+                wandb.log({
+                    'fid{}'.format(postfix): fid,
+                    'is{}'.format(postfix): inception_score,
+                    'epoch': epoch
+                })
+        except Exception as e:
+            print(f"Warning: Failed to compute FID/IS metrics: {e}")
         
         # Clean up temporary folder
         if os.path.exists(save_folder):

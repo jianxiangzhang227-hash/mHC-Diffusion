@@ -19,3 +19,5 @@ config: {'model': 'JiT-B/32', 'img_size': 256, 'attn_dropout': 0.0, 'proj_dropou
 2026-02-12 07:13:05,041 INFO    MainThread:3459289 [wandb_run.py:_redirect():2469] Redirects installed.
 2026-02-12 07:13:05,045 INFO    MainThread:3459289 [wandb_init.py:init():1082] run started, returning control to user process
 2026-02-12 07:13:06,585 INFO    MainThread:3459289 [wandb_run.py:_config_callback():1404] config_cb None None {'n_params_millions': 133.1904}
+2026-02-12 10:04:26,216 INFO    wandb-AsyncioManager-main:3459289 [service_client.py:_forward_responses():94] Reached EOF.
+2026-02-12 10:04:26,216 INFO    wandb-AsyncioManager-main:3459289 [mailbox.py:close():154] Closing mailbox, abandoning 1 handles.

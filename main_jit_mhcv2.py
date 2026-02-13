@@ -1,4 +1,4 @@
-# 这个代码是用来跑jit的原始模型，没有加mhc，model_jit_zjx_mhc是加了mhc的代码
+
 import argparse
 import datetime
 import numpy as np
