@@ -24,6 +24,14 @@ import io
 from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
 from torch.utils.data import Dataset # 你的代码片段里有这个
 
+# 添加wandb支持
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+    print("Warning: wandb not available. Install with: pip install wandb")
+
 def get_args_parser():
     parser = argparse.ArgumentParser('JiT', add_help=False)
 
@@ -113,6 +121,20 @@ def get_args_parser():
     parser.add_argument('--dist_url', default='env://',
                         help='URL used to set up distributed training')
 
+    # wandb arguments
+    parser.add_argument('--use_wandb', action='store_true',
+                        help='Use Weights & Biases for logging')
+    parser.add_argument('--wandb_project', default='jit-training', type=str,
+                        help='W&B project name')
+    parser.add_argument('--wandb_entity', default=None, type=str,
+                        help='W&B entity (username or team name)')
+    parser.add_argument('--wandb_run_name', default=None, type=str,
+                        help='W&B run name (auto-generated if not specified)')
+    parser.add_argument('--wandb_log_images', action='store_true',
+                        help='Log generated images to W&B')
+    parser.add_argument('--wandb_log_model', action='store_true',
+                        help='Log model checkpoints to W&B as artifacts')
+
     return parser
 class ZipDataset(Dataset):
     def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
@@ -156,6 +178,20 @@ def main(args):
 
     num_tasks = misc.get_world_size()
     global_rank = misc.get_rank()
+
+    # Initialize wandb (only on main process)
+    if global_rank == 0 and args.use_wandb:
+        # Generate run name if not provided
+        if args.wandb_run_name is None:
+            args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}_lr{args.lr if args.lr else args.blr}"
+        
+        wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            name=args.wandb_run_name,
+            config=vars(args),
+            dir=args.output_dir
+        )
 
     # Set up TensorBoard logging (only on main process)
     if global_rank == 0 and args.output_dir is not None:

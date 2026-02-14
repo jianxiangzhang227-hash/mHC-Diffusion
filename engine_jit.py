@@ -12,6 +12,13 @@ import util.lr_sched as lr_sched
 import torch_fidelity
 import copy
 
+# 添加wandb支持
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, log_writer=None, args=None):
     model.train(True)
@@ -62,6 +69,15 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             if data_iter_step % args.log_freq == 0:
                 log_writer.add_scalar('train_loss', loss_value_reduce, epoch_1000x)
                 log_writer.add_scalar('lr', lr, epoch_1000x)
+        
+        # Log to W&B
+        if WANDB_AVAILABLE and wandb.run is not None and data_iter_step % args.log_freq == 0:
+            wandb.log({
+                'train_loss': loss_value_reduce,
+                'lr': lr,
+                'epoch': epoch,
+                'step': data_iter_step + epoch * len(data_loader)
+            })
 
 
 def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
@@ -155,6 +171,14 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
         log_writer.add_scalar('fid{}'.format(postfix), fid, epoch)
         log_writer.add_scalar('is{}'.format(postfix), inception_score, epoch)
         print("FID: {:.4f}, Inception Score: {:.4f}".format(fid, inception_score))
+        
+        # Log to W&B
+        if WANDB_AVAILABLE and wandb.run is not None:
+            wandb.log({
+                'fid{}'.format(postfix): fid,
+                'is{}'.format(postfix): inception_score,
+                'epoch': epoch
+            })
         shutil.rmtree(save_folder)
 
     torch.distributed.barrier()
