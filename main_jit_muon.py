@@ -320,7 +320,15 @@ def main(args):
                 epoch=epoch,
                 epoch_name="last"
             )
-
+            if global_rank == 0 and args.use_wandb and args.wandb_log_model:
+                # 这里的路径必须和 misc.save_model 保存的路径一致，通常是 checkpoint-last.pth
+                checkpoint_path = os.path.join(args.output_dir, "checkpoint-last.pth")
+                
+                if os.path.exists(checkpoint_path):
+                    # 使用 wandb.save 会自动覆盖云端的旧文件，只保留最新的一份
+                    # policy="live" 表示文件一更新就上传
+                    wandb.save(checkpoint_path, base_path=args.output_dir, policy="live")
+                    print(f">>> Successfully synced {checkpoint_path} to W&B at epoch {epoch}")
         if epoch % 100 == 0 and epoch > 0:
             misc.save_model(
                 args=args,
