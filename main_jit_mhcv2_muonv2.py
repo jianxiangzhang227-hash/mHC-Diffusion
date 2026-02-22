@@ -142,7 +142,8 @@ def get_args_parser():
                         help='Log generated images to W&B')
     parser.add_argument('--wandb_log_model', action='store_true',
                         help='Log model checkpoints to W&B as artifacts')
-
+    parser.add_argument('--wandb_id', default=None, type=str, 
+                        help='手动指定wandb的运行ID。如果想恢复之前的实验，请传入之前的ID')
     return parser
 class ZipDataset(Dataset):
     def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
@@ -202,6 +203,8 @@ def main(args):
             project=args.wandb_project,
             entity=args.wandb_entity,
             name=args.wandb_run_name,
+            id=run_id,                # 这里指定 ID
+            resume="allow",           # 必须配合 allow 才能实现“存在即续传，不存在即新建”
             config=vars(args),
             dir=args.output_dir
         )
