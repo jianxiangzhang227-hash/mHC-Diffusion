@@ -109,7 +109,7 @@ def get_expand_reduce_stream_functions(
     if add_attn_pool_reduce_stream:
         reduce_fn = AttentionPoolReduceStream(dim)
     else:
-        reduce_fn = Reduce('... s d -> ... d', 'mean')
+        reduce_fn = Reduce('... s d -> ... d', 'sum')
 
     return expand_fn, reduce_fn
 
@@ -235,6 +235,7 @@ class ManifoldConstrainedHyperConnections(Module):
         forward_method_names: tuple[str, ...] = (),
         num_dynamic_alpha_proposals = 1,
         use_triton_sinkhorn = False,
+        finetune_mode = False,
     ):
         """
         Appendix J, Algorithm2 in - https://arxiv.org/abs/2409.19606
@@ -242,7 +243,7 @@ class ManifoldConstrainedHyperConnections(Module):
         super().__init__()
 
         self.branch = branch
-
+        self.finetune_mode = finetune_mode
         # frac-connections paper - num_fracs > 1 will be the `m` in their paper https://arxiv.org/abs/2503.14125
 
         assert num_fracs >= 1
@@ -305,7 +306,30 @@ class ManifoldConstrainedHyperConnections(Module):
             self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, num_fracs))
 
             self.h_post_scale = nn.Parameter(torch.ones(()) * 1e-2)
-
+        # =================================================================
+        # === 核心：微调模式下的严格等效初始化 + 噪声破缺 ===
+        # =================================================================
+        if self.finetune_mode:
+            with torch.no_grad():
+                # 1. H_pre: 初始化为 ~1.0。 sigmoid(6.0) ≈ 0.997
+                self.static_alpha.data[:, :num_input_views_fracs].fill_(6.0)
+                
+                # 2. H_res: 初始化为近似单位阵 (保持各流的独立性，避免初始糊化)
+                h_res_part = torch.eye(num_residual_streams_fracs) * 10.0 - 5.0
+                self.static_alpha.data[:, num_input_views_fracs:] = h_res_part
+                
+                # 3. H_post: 初始化为 1 / num_streams。
+                # 公式: sigmoid(beta) * 2 = 1/n => sigmoid(beta) = 1/(2n)
+                if add_branch_out_to_residual:
+                    target_sigmoid = 1.0 / (2.0 * num_residual_streams)
+                    init_beta_val = math.log(target_sigmoid / (1.0 - target_sigmoid))
+                    self.static_beta.data.fill_(init_beta_val)
+                
+                # 4. 注入微小噪声打破对称性！保证多流能向不同方向进化！
+                self.static_alpha.data.add_(torch.randn_like(self.static_alpha.data) * 0.02)
+                if add_branch_out_to_residual:
+                    self.static_beta.data.add_(torch.randn_like(self.static_beta.data) * 0.02)
+        # =================================================================
         # Hres constraint related
         # by default is sinkhorn
 
@@ -386,19 +410,7 @@ class ManifoldConstrainedHyperConnections(Module):
         dynamic_alpha = wc_weight * alpha_scale
 
         alpha = dynamic_alpha + self.static_alpha.float()
-        ###################################################################
-        # === 退化补丁 ===
-        # 1. H_pre: 使用 1000/-1000 确保 Softmax 输出绝对的 [1, 0, 0, 0]
-        alpha[..., :self.num_input_views * self.num_fracs].fill_(-1000.0)
-        alpha[..., 0] = 1000.0 
 
-        # 2. H_res: 使用 1000/-1000 确保 SK 算法输出绝对的单位阵 I
-        alpha_res_part = alpha[..., self.num_input_views * self.num_fracs:]
-        alpha_res_part.fill_(-1000.0)
-        # 将对角线填为 1000.0
-        S = self.num_residual_streams
-        alpha_res_part.view(-1, S, S).diagonal(dim1=-2, dim2=-1).fill_(1000.0)
-        ####################################################################
         # the alpha is now split and "manifold constrained" with sinkhorn and sigmoid
 
         alpha_pre, alpha_residual = alpha[..., :self.num_input_views * self.num_fracs], alpha[..., self.num_input_views * self.num_fracs:]
@@ -426,10 +438,7 @@ class ManifoldConstrainedHyperConnections(Module):
             dynamic_beta = dc_weight * self.h_post_scale.float()
 
             beta = dynamic_beta + self.static_beta.float()
-            #######################################################
-            # --- 补丁：强制 H_post 广播 (sigmoid 后接近 1.0) ---
-            beta.fill_(0.0) 
-            #######################################################
+
             beta = beta.sigmoid() * 2 # for "H_post" manifold constraint
 
         mix_h = einsum(alpha, residuals.float(), '... s f tf, ... s f d -> ... tf d')
@@ -754,7 +763,7 @@ class FinalLayer(nn.Module):
 
 class JiTBlock(nn.Module):
     def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, attn_drop=0.0, proj_drop=0.0, 
-                 num_streams=4, layer_index=0):
+                 num_streams=4, layer_index=0, finetune_mode=False):
         super().__init__()
         self.norm1 = RMSNorm(hidden_size, eps=1e-6)
         self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, qk_norm=True,
@@ -771,14 +780,16 @@ class JiTBlock(nn.Module):
         self.mhc_attn = ManifoldConstrainedHyperConnections(
             num_residual_streams=num_streams,
             dim=hidden_size,
-            layer_index=layer_index * 2, # 确保索引唯一
-            dropout=proj_drop
+            layer_index=layer_index * 2, 
+            dropout=proj_drop,
+            finetune_mode=finetune_mode # <--- 传入
         )
         self.mhc_mlp = ManifoldConstrainedHyperConnections(
             num_residual_streams=num_streams,
             dim=hidden_size,
             layer_index=layer_index * 2 + 1,
-            dropout=proj_drop
+            dropout=proj_drop,
+            finetune_mode=finetune_mode # <--- 传入
         )
 
     @torch.compile
@@ -838,7 +849,8 @@ class JiT(nn.Module):
         bottleneck_dim=128,
         in_context_len=32,
         in_context_start=8,
-        num_streams=4 # 默认流数
+        num_streams=4, # 默认流数
+        finetune_mode=False
     ):
         super().__init__()
         self.num_streams = num_streams # 保存流数
@@ -851,7 +863,7 @@ class JiT(nn.Module):
         self.in_context_len = in_context_len
         self.in_context_start = in_context_start
         self.num_classes = num_classes
-
+        self.finetune_mode = finetune_mode
         # time and class embed
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size)
@@ -888,6 +900,7 @@ class JiT(nn.Module):
                      attn_drop=attn_drop if (depth // 4 * 3 > i >= depth // 4) else 0.0,
                      proj_drop=proj_drop if (depth // 4 * 3 > i >= depth // 4) else 0.0,
                      # === 传递参数 ===
+                     finetune_mode=self.finetune_mode,
                      num_streams=num_streams,
                      layer_index=i)
             for i in range(depth)
@@ -897,10 +910,34 @@ class JiT(nn.Module):
         self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
 
         self.initialize_weights()
-        # === 新增 mHC 的 expand/reduce 函数 ===
-        self.expand_fn, self.reduce_fn = get_expand_reduce_stream_functions(
-            num_streams, add_stream_embed=False, dim=hidden_size
-        )
+        if self.finetune_mode:
+            class FinetuneExpand(nn.Module):
+                def __init__(self, n_streams):
+                    super().__init__()
+                    self.n_streams = n_streams
+                    
+                def forward(self, x):
+                    # x: [B, L, D]
+                    # 1. 在倒数第二维插入 S 维度 (Repeat)
+                    # out: [B, L, S, D]
+                    # 注意：einops 'repeat' 写法: repeat(x, '... d -> ... s d', s=self.n_streams)
+                    # 或者原生写法：
+                    out = x.unsqueeze(-2).repeat(*([1]*(x.ndim-1)), self.n_streams, 1)
+                    
+                    # 2. 数值缩放 (Signal Scaling)
+                    # 既然 reduce_fn 是 sum，这里除以 n，总和依然是 x，实现恒等映射
+                    return out / self.n_streams
+                    
+            self.expand_fn = FinetuneExpand(num_streams)
+            
+            # 严格使用 sum，在 S 维度 (倒数第二维) 求和
+            # 输入 [B, L, S, D] -> 输出 [B, L, D]
+            self.reduce_fn = Reduce('... s d -> ... d', 'sum')
+        else:
+            # 全量训练模式，保持原逻辑
+            self.expand_fn, self.reduce_fn = get_expand_reduce_stream_functions(
+                num_streams, add_stream_embed=False, dim=hidden_size
+            )
 
     def initialize_weights(self):
         # Initialize transformer layers:
@@ -1032,4 +1069,3 @@ JiT_models = {
     'JiT-H/16': JiT_H_16,
     'JiT-H/32': JiT_H_32,
 }
-

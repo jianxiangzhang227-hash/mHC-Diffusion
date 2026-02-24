@@ -15,6 +15,7 @@ class Denoiser(nn.Module):
             num_classes=args.class_num,
             attn_drop=args.attn_dropout,
             proj_drop=args.proj_dropout,
+            finetune_mode=getattr(args, 'finetune', False) # <--- 获取外部传入的标志
         )
         self.img_size = args.img_size
         self.num_classes = args.class_num
@@ -124,7 +125,13 @@ class Denoiser(nn.Module):
     @torch.no_grad()
     def update_ema(self):
         source_params = list(self.parameters())
+        
+        # 优化：只对 requires_grad=True 的参数（即 mHC 参数）执行 EMA 计算
+        # 因为冻结的基础模型权重永远不更新，执行 EMA 是无意义的算力浪费
         for targ, src in zip(self.ema_params1, source_params):
-            targ.detach().mul_(self.ema_decay1).add_(src, alpha=1 - self.ema_decay1)
+            if src.requires_grad:
+                targ.detach().mul_(self.ema_decay1).add_(src, alpha=1 - self.ema_decay1)
+                
         for targ, src in zip(self.ema_params2, source_params):
-            targ.detach().mul_(self.ema_decay2).add_(src, alpha=1 - self.ema_decay2)
+            if src.requires_grad:
+                targ.detach().mul_(self.ema_decay2).add_(src, alpha=1 - self.ema_decay2)

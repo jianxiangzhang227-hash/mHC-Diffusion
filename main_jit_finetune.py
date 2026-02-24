@@ -16,13 +16,14 @@ from util.crop import center_crop_arr
 import util.misc as misc
 
 import copy
-from engine_jit import train_one_epoch, evaluate
+from engine_jit_muonv2 import train_one_epoch, evaluate
 
 from denoiser_finetune import Denoiser
 import zipfile
 import io
 from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
 from torch.utils.data import Dataset # 你的代码片段里有这个
+from muon import Muon
 
 # 添加wandb支持
 try:
@@ -76,6 +77,13 @@ def get_args_parser():
                         help='Pin CPU memory in DataLoader for faster GPU transfers')
     parser.add_argument('--no_pin_mem', action='store_false', dest='pin_mem')
     parser.set_defaults(pin_mem=True)
+
+    parser.add_argument('--use_muon', action='store_true',
+                    help='Use Muon optimizer for matrix parameters')
+    parser.add_argument('--muon_lr', type=float, default=0.02,
+                    help='Learning rate for Muon optimizer')
+    parser.add_argument('--muon_momentum', type=float, default=0.95,
+                    help='Momentum for Muon optimizer')
 
     # sampling
     parser.add_argument('--sampling_method', default='heun', type=str,
@@ -136,6 +144,11 @@ def get_args_parser():
                         help='Log model checkpoints to W&B as artifacts')
     parser.add_argument('--wandb_id', default=None, type=str, 
                         help='手动指定wandb的运行ID。如果想恢复之前的实验，请传入之前的ID')
+
+    parser.add_argument('--finetune', action='store_true',
+                        help='Enable finetune mode (loads base JiT model and trains mHC)')
+    parser.add_argument('--pretrained_path', type=str, default='',
+                        help='Path to the pretrained base JiT model checkpoint')
     return parser
 class ZipDataset(Dataset):
     def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
@@ -180,28 +193,27 @@ def main(args):
     num_tasks = misc.get_world_size()
     global_rank = misc.get_rank()
 
-    # Initialize wandb (only on main process)
-    if global_rank == 0 and args.use_wandb:
-        # Generate run name if not provided
-        if args.wandb_run_name is None:
-            args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}_lr{args.lr if args.lr else args.blr}"
-        
-        wandb.init(
-            project=args.wandb_project,
-            entity=args.wandb_entity,
-            name=args.wandb_run_name,
-            id=run_id,                # 这里指定 ID
-            resume="allow",           # 必须配合 allow 才能实现“存在即续传，不存在即新建”
-            config=vars(args),
-            dir=args.output_dir
-        )
-
     # Set up TensorBoard logging (only on main process)
     if global_rank == 0 and args.output_dir is not None:
         os.makedirs(args.output_dir, exist_ok=True)
         log_writer = SummaryWriter(log_dir=args.output_dir)
     else:
         log_writer = None
+
+    # Initialize wandb (only on main process)
+    if args.use_wandb and WANDB_AVAILABLE and global_rank == 0:
+        if args.wandb_run_name is None:
+            args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}_lr{args.lr if args.lr else args.blr}"
+        wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            name=args.wandb_run_name,
+            id=args.wandb_id,                # 这里指定 ID
+            resume="allow",           # 必须配合 allow 才能实现“存在即续传，不存在即新建”
+            config=vars(args),
+            dir=args.output_dir
+        )
+        print(f"Initialized W&B run: {wandb.run.name}")
 
     # Data augmentation transforms
     transform_train = transforms.Compose([
@@ -240,11 +252,9 @@ def main(args):
 
     # Create denoiser
     model = Denoiser(args)
-
-    print("Model =", model)
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print("Number of trainable parameters: {:.6f}M".format(n_params / 1e6))
-
+    print(f"\n[DEBUG CHECK] Model Finetune Mode: {model.net.finetune_mode}")
+    if getattr(args, 'finetune', False) and not model.net.finetune_mode:
+        raise RuntimeError("CRITICAL ERROR: Args has --finetune, but Model is running in Standard Mode! Check Denoiser.__init__.")
     model.to(device)
 
     eff_batch_size = args.batch_size * misc.get_world_size()
@@ -255,42 +265,208 @@ def main(args):
     print("Actual lr: {:.2e}".format(args.lr))
     print("Effective batch size: %d" % eff_batch_size)
 
-    model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
+    # ========================================
+    # 【关键顺序修复】
+    # 1. 先创建 DDP 包装
+    # 2. 然后加载checkpoint（如果需要）
+    # 3. 然后冻结参数（finetune模式）
+    # 4. 最后创建优化器
+    # ========================================
+    
+    # find_unused_parameters=True 必需: 微调时会冻结参数，导致某些参数没有梯度
+    model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
     model_without_ddp = model.module
 
-    # Set up optimizer with weight decay adjustment for bias and norm layers
-    param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
-    optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
-    print(optimizer)
+    # ===============================================
+    # Step 0: 初始化 EMA（在加载前）
+    # ===============================================
+    model_without_ddp.ema_params1 = copy.deepcopy(list(model_without_ddp.parameters()))
+    model_without_ddp.ema_params2 = copy.deepcopy(list(model_without_ddp.parameters()))
 
-    # Resume from checkpoint if provided
+    # ===============================================
+    # Step 1: 加载预训练权重（优先级最高）
+    # ===============================================
     checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
+    finetune_mode = getattr(args, 'finetune', False)
+    finetune_freeze = False  # 默认不冻结
+    
     if checkpoint_path and os.path.exists(checkpoint_path):
+        # 1. 断点续训：恢复完整的训练状态（包括优化器状态）
+        print("\n" + "="*70)
+        if finetune_mode:
+            print("[FINETUNE RESUME MODE] Resuming finetune training from checkpoint...")
+        else:
+            print("[FULL TRAINING RESUME MODE] Resuming full training from checkpoint...")
+        
         checkpoint = torch.load(checkpoint_path, map_location='cpu')
-        model_without_ddp.load_state_dict(checkpoint['model'], strict=False) 
+        model_without_ddp.load_state_dict(checkpoint['model'], strict=False)
 
-        ema_state_dict1 = checkpoint['model_ema1']
-        ema_state_dict2 = checkpoint['model_ema2']
-        model_without_ddp.ema_params1 = [
-            ema_state_dict1.get(name, param.data).cuda() 
-            for name, param in model_without_ddp.named_parameters()
-        ]
-        model_without_ddp.ema_params2 = [
-            ema_state_dict2.get(name, param.data).cuda() 
-            for name, param in model_without_ddp.named_parameters()
-        ]
-        print("Resumed checkpoint from", args.resume)
-
-        if 'optimizer' in checkpoint and 'epoch' in checkpoint:
-            optimizer.load_state_dict(checkpoint['optimizer'])
-            args.start_epoch = checkpoint['epoch'] + 1
-            print("Loaded optimizer & scaler state!")
+        ema_state_dict1 = checkpoint.get('model_ema1', {})
+        ema_state_dict2 = checkpoint.get('model_ema2', {})
+        model_without_ddp.ema_params1 = [ema_state_dict1.get(name, param.data).cuda() if isinstance(ema_state_dict1, dict) else param.data.cuda() for name, param in model_without_ddp.named_parameters()]
+        model_without_ddp.ema_params2 = [ema_state_dict2.get(name, param.data).cuda() if isinstance(ema_state_dict2, dict) else param.data.cuda() for name, param in model_without_ddp.named_parameters()]
+        
+        print(f"✓ Resumed model weights from {args.resume}")
+        print(f"✓ Restored EMA states")
+        print("="*70 + "\n")
         del checkpoint
-    else:
+        
+        # 【关键修复】即使在 resume 模式，如果 --finetune 也被设置，必须冻结参数！
+        finetune_freeze = finetune_mode
+
+    elif finetune_mode:
+        # 2. 微调初始化：加载原生 JiT 权重（从头开始微调）
+        print("\n" + "="*70)
+        print("[FINETUNE INIT MODE] Starting new finetune from base JiT weights...")
+        if not os.path.exists(args.pretrained_path):
+            raise ValueError(f"Finetune enabled but pretrained path missing: {args.pretrained_path}")
+            
+        checkpoint = torch.load(args.pretrained_path, map_location='cpu')
+        state_dict = checkpoint['model']
+        
+        # ------------------- [DEBUG 1: 检查前缀] -------------------
+        checkpoint_sample_key = list(state_dict.keys())[0]
+        model_sample_key = list(model_without_ddp.state_dict().keys())[0]
+        print(f"[DEBUG] Checkpoint Sample Key: {checkpoint_sample_key}")
+        print(f"[DEBUG] Model Sample Key:      {model_sample_key}")
+        
+        # 自动修复前缀逻辑
+        # 如果模型有 'net.' 前缀而 checkpoint 没有，则手动补齐
+        if model_sample_key.startswith('net.') and not checkpoint_sample_key.startswith('net.'):
+            print("[DEBUG] Detected prefix mismatch. Adding 'net.' prefix to checkpoint keys...")
+            state_dict = {'net.' + k: v for k, v in state_dict.items()}
+        # ----------------------------------------------------------
+
+        # 获取加载前某个层的权重均值，用于比对
+        # 随机选一个骨干网络的层，例如第 0 个 block 的 attn qkv
+        test_key = 'net.blocks.0.attn.qkv.weight'
+        if test_key in model_without_ddp.state_dict():
+            val_before = model_without_ddp.state_dict()[test_key].abs().mean().item()
+        else:
+            val_before = 0
+
+        # 执行加载
+        msg = model_without_ddp.load_state_dict(state_dict, strict=False)
+        
+        # ------------------- [DEBUG 2: 验证加载结果] -------------------
+        if test_key in model_without_ddp.state_dict():
+            val_after = model_without_ddp.state_dict()[test_key].abs().mean().item()
+            print(f"[DEBUG] Weight Mean of {test_key}:")
+            print(f"        Before Load: {val_before:.8f}")
+            print(f"        After Load:  {val_after:.8f}")
+            if abs(val_before - val_after) < 1e-9:
+                print("\n[!!! CRITICAL WARNING !!!] WEIGHTS DID NOT CHANGE! Loading failed!")
+            else:
+                print("        Status: SUCCESS (Weights updated)")
+        
+        print(f"✓ Missing keys count: {len(msg.missing_keys)}")
+        # 如果不严谨，这里打印几个 missing_keys 看看，如果是 attn, mlp 说明没加载上
+        important_missing = [k for k in msg.missing_keys if 'blocks' in k and 'mhc' not in k]
+        if len(important_missing) > 0:
+            print(f"[!!!] Missing important backbone keys: {important_missing[:3]}...")
+        # ----------------------------------------------------------
+
+        # 重要：重新初始化 EMA
         model_without_ddp.ema_params1 = copy.deepcopy(list(model_without_ddp.parameters()))
         model_without_ddp.ema_params2 = copy.deepcopy(list(model_without_ddp.parameters()))
-        print("Training from scratch")
+        print("✓ Initialized EMA from loaded weights + active mHC initialization")
+        print("="*70 + "\n")
+        del checkpoint
+        finetune_freeze = True
 
+    else:
+        # 3. 从头全量训练
+        print("\n[Training from scratch - no checkpoint loaded]")
+        print("\n[Training from scratch - no checkpoint loaded]")
+        finetune_freeze = False
+
+    # Step 2: 冻结参数（微调模式）
+    if finetune_freeze:
+        print("\n" + "="*70)
+        print("[PARAM FREEZING] Freezing base JiT backbone, keeping mHC trainable...")
+        frozen_params = 0
+        trainable_params = 0
+        trained_param_names = []
+        
+        for name, param in model_without_ddp.named_parameters():
+            # 【精确的过滤逻辑】
+            # mHC 模块在 JiTBlock 中被命名为 mhc_attn 和 mhc_mlp
+            if '.mhc_attn.' in name or '.mhc_mlp.' in name:
+                param.requires_grad = True
+                trainable_params += param.numel()
+                trained_param_names.append(name)
+            else:
+                param.requires_grad = False
+                frozen_params += param.numel()
+        
+        print(f"✓ Frozen backbone parameters:    {frozen_params / 1e6:.2f} M")
+        print(f"✓ Trainable mHC parameters:      {trainable_params / 1e6:.2f} M")
+        print("="*70 + "\n")
+
+    # 最后再打印总的可训练参数
+    print("Model =", model)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Number of trainable parameters: {n_params/1e6:.6f}M (freeze enabled: {finetune_freeze})")
+
+    # Log model info to wandb
+    if wandb.run is not None:
+        wandb.config.update({"n_params_millions": n_params / 1e6, "finetune_mode": finetune_freeze}, allow_val_change=True)
+
+    # Step 3: 创建优化器（必须在冻结参数之后）
+    if args.use_muon:
+        try:
+            from muon import Muon
+        except Exception:
+            Muon = None
+
+        if Muon is not None:
+            print("Using Muon + AdamW mixed optimizer")
+            muon_params = []
+            adamw_params = []
+            for name, param in model_without_ddp.named_parameters():
+                if param.requires_grad:  # 只添加requires_grad=True的参数
+                    if param.ndim >= 2:  # matrix params -> Muon
+                        muon_params.append(param)
+                    else:
+                        adamw_params.append(param)
+
+            print(f"Muon: {len(muon_params)} matrix params, AdamW: {len(adamw_params)} vector params")
+
+            muon_optimizer = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum)
+            adamw_optimizer = torch.optim.AdamW(adamw_params, lr=args.lr, betas=(0.9, 0.95),
+                                                weight_decay=args.weight_decay)
+
+            optimizer = [muon_optimizer, adamw_optimizer]
+        else:
+            print("Muon not available, falling back to AdamW")
+            param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
+            optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
+    else:
+        param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
+        optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
+
+    print(optimizer)
+    
+    # ===============================================
+    # Step 4: 加载优化器状态（仅在断点续训时）
+    # ===============================================
+    if checkpoint_path and os.path.exists(checkpoint_path) and not finetune_freeze:
+        # 只在断点续训模式加载优化器
+        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        if 'optimizer' in checkpoint and 'epoch' in checkpoint:
+            if isinstance(optimizer, list):
+                if isinstance(checkpoint.get('optimizer'), list):
+                    for i, opt in enumerate(optimizer):
+                        if i < len(checkpoint['optimizer']):
+                            opt.load_state_dict(checkpoint['optimizer'][i])
+                            print(f"✓ Loaded optimizer {i} state")
+            else:
+                optimizer.load_state_dict(checkpoint['optimizer'])
+                print(f"✓ Loaded optimizer state")
+            args.start_epoch = checkpoint.get('epoch', 0) + 1
+            print(f"✓ Resuming from epoch {args.start_epoch}")
+        del checkpoint
+    
     # Evaluate generation
     if args.evaluate_gen:
         print("Evaluating checkpoint at {} epoch".format(args.start_epoch))
@@ -318,6 +494,7 @@ def main(args):
                 epoch=epoch,
                 epoch_name="last"
             )
+
             if global_rank == 0 and args.use_wandb and args.wandb_log_model:
                 # 这里的路径必须和 misc.save_model 保存的路径一致，通常是 checkpoint-last.pth
                 checkpoint_path = os.path.join(args.output_dir, "checkpoint-last.pth")
@@ -326,7 +503,7 @@ def main(args):
                     # 使用 wandb.save 会自动覆盖云端的旧文件，只保留最新的一份
                     # policy="live" 表示文件一更新就上传
                     wandb.save(checkpoint_path, base_path=args.output_dir, policy="live")
-                    print(f">>> Successfully synced {checkpoint_path} to W&B at epoch {epoch}")            
+                    print(f">>> Successfully synced {checkpoint_path} to W&B at epoch {epoch}")  
 
         if epoch % 100 == 0 and epoch > 0:
             misc.save_model(
@@ -349,6 +526,11 @@ def main(args):
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time:', total_time_str)
+
+    # Log final training time to wandb
+    if wandb.run is not None:
+        wandb.log({"total_training_time_seconds": int(total_time)})
+        wandb.finish()
 
 
 if __name__ == '__main__':

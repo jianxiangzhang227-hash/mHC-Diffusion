@@ -199,7 +199,7 @@ def main(args):
             project=args.wandb_project,
             entity=args.wandb_entity,
             name=args.wandb_run_name,
-            id=run_id,                # 这里指定 ID
+            id=args.wandb_id,                # 这里指定 ID
             resume="allow",           # 必须配合 allow 才能实现“存在即续传，不存在即新建”  
             config=vars(args),
             dir=args.output_dir
