@@ -311,21 +311,32 @@ class ManifoldConstrainedHyperConnections(Module):
         # =================================================================
         if self.finetune_mode:
             with torch.no_grad():
-                # 1. H_pre: 初始化为 ~1.0。 sigmoid(6.0) ≈ 0.997
+                # 1. H_pre: 初始化为强偏置的 1.0
+                # 使用 6.0 确保初始状态 99.7% 接近原模型，同时保留足够的梯度用于学习
                 self.static_alpha.data[:, :num_input_views_fracs].fill_(6.0)
                 
-                # 2. H_res: 初始化为近似单位阵 (保持各流的独立性，避免初始糊化)
-                h_res_part = torch.eye(num_residual_streams_fracs) * 10.0 - 5.0
-                self.static_alpha.data[:, num_input_views_fracs:] = h_res_part
+                # 2. H_res: 初始化为平滑单位阵 I
+                # 对角线 6.0，其余 -6.0。经过 Sinkhorn 迭代后会形成非常干净的 Identity 状态
+                self.static_alpha.data[:, num_input_views_fracs:].fill_(-6.0)
+                S_total = num_residual_streams * num_fracs
+                self.static_alpha.data[:, num_input_views_fracs:].view(S_total, S_total).diagonal().fill_(6.0)
                 
-                # 3. H_post: 初始化为 1 / num_streams。
-                # 公式: sigmoid(beta) * 2 = 1/n => sigmoid(beta) = 1/(2n)
+                # 3. H_post: 严格数学对齐 (1/n 缩放)
+                # 这个值不需要极端化，因为它本身就处于 Sigmoid 的高梯度区
                 if add_branch_out_to_residual:
                     target_sigmoid = 1.0 / (2.0 * num_residual_streams)
                     init_beta_val = math.log(target_sigmoid / (1.0 - target_sigmoid))
                     self.static_beta.data.fill_(init_beta_val)
                 
-                # 4. 注入微小噪声打破对称性！保证多流能向不同方向进化！
+                # 4. 恢复动态路径的学习能力
+                # 将缩放因子设为 0.01 (1e-2)，允许模型在训练初期就开始感知输入特征并调整路径
+                self.pre_branch_scale.data.fill_(0.01)
+                self.residual_scale.data.fill_(0.01)
+                if add_branch_out_to_residual:
+                    self.h_post_scale.data.fill_(0.01)
+                
+                # 5. 【关键】注入随机噪声，打破多流对称性
+                # 这 0.02 的噪声是“进化种子”，它让 4 个流在训练第一步就开始分化
                 self.static_alpha.data.add_(torch.randn_like(self.static_alpha.data) * 0.02)
                 if add_branch_out_to_residual:
                     self.static_beta.data.add_(torch.randn_like(self.static_beta.data) * 0.02)

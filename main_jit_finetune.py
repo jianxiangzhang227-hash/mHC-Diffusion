@@ -315,63 +315,51 @@ def main(args):
         finetune_freeze = finetune_mode
 
     elif finetune_mode:
-        # 2. 微调初始化：加载原生 JiT 权重（从头开始微调）
+        # =================================================================
+        # 首次启动微调阶段：加载【预训练骨干】，初始化【待训练 mHC】
+        # =================================================================
         print("\n" + "="*70)
-        print("[FINETUNE INIT MODE] Starting new finetune from base JiT weights...")
+        print("[MHC FINETUNE: START]")
+        print("Step 1: Loading optimal backbone weights (Identity Source)...")
+        
         if not os.path.exists(args.pretrained_path):
-            raise ValueError(f"Finetune enabled but pretrained path missing: {args.pretrained_path}")
+            raise ValueError(f"Pretrained backbone path missing: {args.pretrained_path}")
             
         checkpoint = torch.load(args.pretrained_path, map_location='cpu')
-        state_dict = checkpoint['model']
         
-        # ------------------- [DEBUG 1: 检查前缀] -------------------
+        # 1. 权重源选择：优先加载 model_ema1 (3.6 FID 的来源)
+        if 'model_ema1' in checkpoint:
+            state_dict = checkpoint['model_ema1']
+            print("✓ Detected 'model_ema1'. Using high-precision weights.")
+        else:
+            state_dict = checkpoint['model']
+            print("! Using standard 'model' weights.")
+        
+        # 2. 名字对齐：为骨干权重补齐 Denoiser 要求的 'net.' 前缀
         checkpoint_sample_key = list(state_dict.keys())[0]
         model_sample_key = list(model_without_ddp.state_dict().keys())[0]
-        print(f"[DEBUG] Checkpoint Sample Key: {checkpoint_sample_key}")
-        print(f"[DEBUG] Model Sample Key:      {model_sample_key}")
-        
-        # 自动修复前缀逻辑
-        # 如果模型有 'net.' 前缀而 checkpoint 没有，则手动补齐
         if model_sample_key.startswith('net.') and not checkpoint_sample_key.startswith('net.'):
-            print("[DEBUG] Detected prefix mismatch. Adding 'net.' prefix to checkpoint keys...")
             state_dict = {'net.' + k: v for k, v in state_dict.items()}
-        # ----------------------------------------------------------
 
-        # 获取加载前某个层的权重均值，用于比对
-        # 随机选一个骨干网络的层，例如第 0 个 block 的 attn qkv
-        test_key = 'net.blocks.0.attn.qkv.weight'
-        if test_key in model_without_ddp.state_dict():
-            val_before = model_without_ddp.state_dict()[test_key].abs().mean().item()
-        else:
-            val_before = 0
+        # 3. 严格保护：过滤掉权重文件中任何可能干扰 mHC 初始化的键
+        filtered_state_dict = {k: v for k, v in state_dict.items() if '.mhc_attn.' not in k and '.mhc_mlp.' not in k}
 
-        # 执行加载
-        msg = model_without_ddp.load_state_dict(state_dict, strict=False)
+        # 4. 执行加载：将 3.6 FID 的基因注入当前模型
+        msg = model_without_ddp.load_state_dict(filtered_state_dict, strict=False)
         
-        # ------------------- [DEBUG 2: 验证加载结果] -------------------
-        if test_key in model_without_ddp.state_dict():
-            val_after = model_without_ddp.state_dict()[test_key].abs().mean().item()
-            print(f"[DEBUG] Weight Mean of {test_key}:")
-            print(f"        Before Load: {val_before:.8f}")
-            print(f"        After Load:  {val_after:.8f}")
-            if abs(val_before - val_after) < 1e-9:
-                print("\n[!!! CRITICAL WARNING !!!] WEIGHTS DID NOT CHANGE! Loading failed!")
-            else:
-                print("        Status: SUCCESS (Weights updated)")
+        # 5. 核心同步：由于采样函数使用 ema_params1，必须立刻将加载好的权重同步过去
+        # 否则你在第 0 步评测时，模型会因为“EMA 还没更新”而跑出随机结果
+        model_without_ddp.ema_params1 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
+        model_without_ddp.ema_params2 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
         
-        print(f"✓ Missing keys count: {len(msg.missing_keys)}")
-        # 如果不严谨，这里打印几个 missing_keys 看看，如果是 attn, mlp 说明没加载上
-        important_missing = [k for k in msg.missing_keys if 'blocks' in k and 'mhc' not in k]
-        if len(important_missing) > 0:
-            print(f"[!!!] Missing important backbone keys: {important_missing[:3]}...")
-        # ----------------------------------------------------------
-
-        # 重要：重新初始化 EMA
-        model_without_ddp.ema_params1 = copy.deepcopy(list(model_without_ddp.parameters()))
-        model_without_ddp.ema_params2 = copy.deepcopy(list(model_without_ddp.parameters()))
-        print("✓ Initialized EMA from loaded weights + active mHC initialization")
+        # 验证：检查 mHC 是否保持了你设定的极端退化值 (如 20.0 或 100.0)
+        sample_mhc = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
+        print(f"✓ Backbone loaded. mHC Initial Alpha: {sample_mhc.data[0,0].item():.2f} (Identity Check)")
+        print(f"✓ EMA buffers synchronized with pretrained backbone.")
         print("="*70 + "\n")
+        
         del checkpoint
+        # 触发接下来的 Step 2 冻结逻辑，确保只训练 mHC
         finetune_freeze = True
 
     else:
