@@ -8,3 +8,4 @@ wandb/
 *.pth
 fid_stats/
 *.png
+wandb
