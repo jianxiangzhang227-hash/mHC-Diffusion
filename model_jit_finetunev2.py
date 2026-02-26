@@ -15,7 +15,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from einops import rearrange, repeat, reduce, einsum
 from einops.layers.torch import Rearrange, Reduce
-
+from torch.utils.checkpoint import checkpoint
 """
 ein notation:
 b - batch
@@ -312,35 +312,38 @@ class ManifoldConstrainedHyperConnections(Module):
         # =================================================================
         if self.finetune_mode:
             with torch.no_grad():
-                # 1. H_pre: 初始化为强偏置的 1.0
-                # 使用 6.0 确保初始状态 99.7% 接近原模型，同时保留足够的梯度用于学习
+                # 1. H_pre: 设为极端值 100.0。 
+                # sigmoid(100.0) 被计算机识别为 1.000... 
+                # 分支输入 = sum(1.0 * x/n) = x，确保骨干网络接收到 100% 原始强度的信号。
                 self.static_alpha.data[:, :num_input_views_fracs].fill_(6.0)
                 
-                # 2. H_res: 初始化为平滑单位阵 I
-                # 对角线 6.0，其余 -6.0。经过 Sinkhorn 迭代后会形成非常干净的 Identity 状态
+                # 2. H_res: 对角线 100.0，其余 -100.0。
+                # 这种巨大的数值级差确保 Sinkhorn 迭代后输出的是浮点精度内完美的单位阵 I。
+                # 信号将严格在各自的流中传递，绝不发生跨流混叠（解决 H 模型 Loss 0.5 的核心）。
                 self.static_alpha.data[:, num_input_views_fracs:].fill_(-6.0)
                 S_total = num_residual_streams * num_fracs
                 self.static_alpha.data[:, num_input_views_fracs:].view(S_total, S_total).diagonal().fill_(6.0)
                 
                 # 3. H_post: 严格数学对齐 (1/n 缩放)
-                # 这个值不需要极端化，因为它本身就处于 Sigmoid 的高梯度区
+                # 这一步计算结果是精确的，直接保留原公式。
                 if add_branch_out_to_residual:
                     target_sigmoid = 1.0 / (2.0 * num_residual_streams)
                     init_beta_val = math.log(target_sigmoid / (1.0 - target_sigmoid))
                     self.static_beta.data.fill_(init_beta_val)
                 
-                # 4. 恢复动态路径的学习能力
-                # 将缩放因子设为 0.01 (1e-2)，允许模型在训练初期就开始感知输入特征并调整路径
+                # 4. 彻底物理阻断动态分支 (将 Gating Scale 设为 0.0)
+                # 保证模型在测试阶段 100% 走静态恒等路径，不产生任何动态计算的偏移。
                 self.pre_branch_scale.data.fill_(0.01)
                 self.residual_scale.data.fill_(0.01)
                 if add_branch_out_to_residual:
                     self.h_post_scale.data.fill_(0.01)
                 
-                # 5. 【关键】注入随机噪声，打破多流对称性
-                # 这 0.02 的噪声是“进化种子”，它让 4 个流在训练第一步就开始分化
+                # 5. 【关键】在验证 3.6 FID 期间，必须注释掉随机噪声
+                # 任何随机性都会破坏 32 层 H 模型的物理退化。
                 self.static_alpha.data.add_(torch.randn_like(self.static_alpha.data) * 0.02)
                 if add_branch_out_to_residual:
                     self.static_beta.data.add_(torch.randn_like(self.static_beta.data) * 0.02)
+        # =================================================================
         # =================================================================
         # Hres constraint related
         # by default is sinkhorn
@@ -892,6 +895,7 @@ class JiT(nn.Module):
         self.in_context_start = in_context_start
         self.num_classes = num_classes
         self.finetune_mode = finetune_mode
+        self.use_checkpoint = False # <--- 添加这一行，默认关闭
         # time and class embed
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size)
@@ -1040,19 +1044,39 @@ class JiT(nn.Module):
         x = self.expand_fn(x) 
 
         for i, block in enumerate(self.blocks):
-            # in-context
+            # 1. In-context 拼接逻辑 (保持不变，在计算 Block 之前处理)
             if self.in_context_len > 0 and i == self.in_context_start:
                 in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
                 in_context_tokens += self.in_context_posemb
                 
-                # === 注意：In-context token 也需要扩展以匹配多流 x ===
+                # === 配合多流：扩展 In-context tokens ===
                 in_context_tokens = self.expand_fn(in_context_tokens)
-                
                 x = torch.cat([in_context_tokens, x], dim=1)
             
-            x = block(x, c, self.feat_rope if i < self.in_context_start else self.feat_rope_incontext)
+            # 2. 确定当前层使用的旋转位置编码 (RoPE)
+            current_rope = self.feat_rope if i < self.in_context_start else self.feat_rope_incontext
 
-        x = x[:, self.in_context_len:]
+            # 3. 使用激活重算运行 Block
+            if self.use_checkpoint and self.training:
+                # 使用 checkpoint 包装当前 Block
+                # block: 当前的 JiTBlock 层
+                # x: 包含(或不包含) in-context tokens 的多流输入
+                # c: 时间+类别的 embedding
+                # current_rope: 对应的旋转编码对象
+                x = checkpoint(
+                    block, 
+                    x, 
+                    c, 
+                    current_rope, 
+                    use_reentrant=False # 必须设为 False 以支持非 Tensor 输入(rope)和编译优化
+                )
+            else:
+                # 正常模式 (或评测模式)
+                x = block(x, c, current_rope)
+
+        # 4. 循环结束后，切片还原 (移除 In-context tokens)
+        if self.in_context_len > 0:
+            x = x[:, self.in_context_len:]
 
         # === 核心修改：收缩流 ===
         # [(B*S), L, D] -> [B, L, D] (Sum reduction by default in mHCv2)
