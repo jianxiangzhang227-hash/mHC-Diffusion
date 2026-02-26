@@ -21,21 +21,29 @@ except ImportError:
 
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, 
-                    log_writer=None, wandb_run=None, args=None):
+                    log_writer=None, args=None):
     model.train(True)
     metric_logger = misc.MetricLogger(delimiter="  ")
     metric_logger.add_meter('lr', misc.SmoothedValue(window_size=1, fmt='{value:.6f}'))
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 20
 
-    optimizer.zero_grad()
+    if isinstance(optimizer, list):
+        for opt in optimizer:
+            opt.zero_grad()
+    else:
+        optimizer.zero_grad()
 
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
     for data_iter_step, (x, labels) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         # per iteration (instead of per epoch) lr scheduler
-        lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
+        if isinstance(optimizer, list):
+            for opt in optimizer:
+                lr_sched.adjust_learning_rate(opt, data_iter_step / len(data_loader) + epoch, args)
+        else:
+            lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
 
         # normalize image to [-1, 1]
         x = x.to(device, non_blocking=True).to(torch.float32).div_(255)
@@ -50,42 +58,79 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             print("Loss is {}, stopping training".format(loss_value))
             sys.exit(1)
 
-        optimizer.zero_grad()
+        if isinstance(optimizer, list):
+            for opt in optimizer:
+                opt.zero_grad()
+        else:
+            optimizer.zero_grad()
+
         loss.backward()
-        optimizer.step()
+
+        if isinstance(optimizer, list):
+            for opt in optimizer:
+                opt.step()
+        else:
+            optimizer.step()
 
         torch.cuda.synchronize()
 
         model_without_ddp.update_ema()
 
         metric_logger.update(loss=loss_value)
-        lr = optimizer.param_groups[0]["lr"]
+        if isinstance(optimizer, list):
+            lr = optimizer[0].param_groups[0]["lr"]  # Muon的lr
+        else:
+            lr = optimizer.param_groups[0]["lr"]
         metric_logger.update(lr=lr)
 
         loss_value_reduce = misc.all_reduce_mean(loss_value)
 
         # Calculate global step for logging
         global_step = epoch * len(data_loader) + data_iter_step
-
+        
         # Log to TensorBoard
         if log_writer is not None and data_iter_step % args.log_freq == 0:
             # Use epoch_1000x as the x-axis in TensorBoard to calibrate curves.
             epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
             log_writer.add_scalar('train_loss', loss_value_reduce, epoch_1000x)
             log_writer.add_scalar('lr', lr, epoch_1000x)
-
+        
         # Log to W&B
-        if wandb_run is not None and WANDB_AVAILABLE and data_iter_step % args.log_freq == 0:
+        if wandb.run is not None and data_iter_step % args.log_freq == 0:
             wandb_log_dict = {
-                'train/loss': loss_value_reduce,
-                'train/lr': lr,
-                'train/epoch': epoch,
-                'train/step': global_step
+                'train_loss': loss_value_reduce,
+                'lr': lr,
+                'epoch': epoch,
+                'step': data_iter_step + epoch * len(data_loader)
             }
-            wandb.log(wandb_log_dict, step=global_step)
+            
+            # Log separate learning rates for Muon + AdamW
+            if isinstance(optimizer, list):
+                wandb_log_dict['train_muon_lr'] = optimizer[0].param_groups[0]["lr"]
+                wandb_log_dict['train_adamw_lr'] = optimizer[1].param_groups[0]["lr"]
+            
+            # === Add mHC rank monitoring ===
+            if misc.get_rank() == 0:
+                full_rank_count = 0
+                total_mhc = 0
+                # Collect all mHC modules from the network
+                for block in model_without_ddp.net.blocks:
+                    for mhc in [block.mhc_attn, block.mhc_mlp]:
+                        if hasattr(mhc, 'last_alpha_residual') and mhc.last_alpha_residual is not None:
+                            mat = mhc.last_alpha_residual
+                            # Compute rank
+                            rank = torch.linalg.matrix_rank(mat).item()
+                            if rank == mat.shape[-1]:  # full rank if rank equals matrix dimension
+                                full_rank_count += 1
+                            total_mhc += 1
+                if total_mhc > 0:
+                    full_rank_ratio = full_rank_count / total_mhc
+                    wandb_log_dict['mhc_full_rank_ratio'] = full_rank_ratio
+
+            wandb.log(wandb_log_dict)
 
 
-def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wandb_run=None):
+def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
 
     model_without_ddp.eval()
     world_size = misc.get_world_size()
@@ -149,9 +194,9 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
             gen_img = np.round(np.clip(sampled_images[b_id].numpy().transpose([1, 2, 0]) * 255, 0, 255))
             gen_img = gen_img.astype(np.uint8)[:, :, ::-1]
             cv2.imwrite(os.path.join(save_folder, '{}.png'.format(str(img_id).zfill(5))), gen_img)
-
+            
             # Collect samples for wandb logging (only from rank 0)
-            if wandb_run is not None and WANDB_AVAILABLE and local_rank == 0 and len(sample_images) < max_samples_to_log:
+            if wandb.run is not None and local_rank == 0 and len(sample_images) < max_samples_to_log:
                 # Convert BGR to RGB for wandb
                 gen_img_rgb = gen_img[:, :, ::-1].copy()
                 sample_images.append(gen_img_rgb)
@@ -164,18 +209,14 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
     model_without_ddp.load_state_dict(model_state_dict)
 
     # compute FID and IS
-    metrics_computed = False
-    fid = None
-    inception_score = None
-
-    if log_writer is not None or wandb_run is not None:
+    if log_writer is not None:
         if args.img_size == 256:
             fid_statistics_file = 'fid_stats/jit_in256_stats.npz'
         elif args.img_size == 512:
             fid_statistics_file = 'fid_stats/jit_in512_stats.npz'
         else:
             raise NotImplementedError
-
+        
         try:
             metrics_dict = torch_fidelity.calculate_metrics(
                 input1=save_folder,
@@ -190,36 +231,21 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
             )
             fid = metrics_dict['frechet_inception_distance']
             inception_score = metrics_dict['inception_score_mean']
-            metrics_computed = True
-            print("FID: {:.4f}, Inception Score: {:.4f}".format(fid, inception_score))
-        except Exception as e:
-            print(f"Warning: Failed to compute FID/IS metrics: {e}")
-
-        # Log to TensorBoard
-        if log_writer is not None and metrics_computed:
             postfix = "_cfg{}_res{}".format(model_without_ddp.cfg_scale, args.img_size)
             log_writer.add_scalar('fid{}'.format(postfix), fid, epoch)
             log_writer.add_scalar('is{}'.format(postfix), inception_score, epoch)
-
-        # Log to W&B
-        if wandb_run is not None and WANDB_AVAILABLE and local_rank == 0:
-            wandb_log_dict = {
-                'eval/epoch': epoch,
-            }
-
-            if metrics_computed:
-                wandb_log_dict['eval/fid'] = fid
-                wandb_log_dict['eval/inception_score'] = inception_score
-
-            # Log sample images
-            if args.wandb_log_images and len(sample_images) > 0:
-                wandb_images = []
-                for img, label in zip(sample_images, sample_labels):
-                    wandb_images.append(wandb.Image(img, caption=f"Class {label}"))
-                wandb_log_dict['eval/generated_samples'] = wandb_images
-
-            wandb.log(wandb_log_dict, step=epoch)
-
+            print("FID: {:.4f}, Inception Score: {:.4f}".format(fid, inception_score))
+            
+            # Log to W&B
+            if wandb.run is not None:
+                wandb.log({
+                    'fid{}'.format(postfix): fid,
+                    'is{}'.format(postfix): inception_score,
+                    'epoch': epoch
+                })
+        except Exception as e:
+            print(f"Warning: Failed to compute FID/IS metrics: {e}")
+        
         # Clean up temporary folder
         if os.path.exists(save_folder):
             shutil.rmtree(save_folder)
