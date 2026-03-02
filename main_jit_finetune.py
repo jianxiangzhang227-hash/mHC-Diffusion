@@ -518,7 +518,7 @@ def main(args):
         train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args)
         if global_rank == 0 and args.use_wandb and wandb.run is not None:
             # 你需要在文件顶部：from engine_jit_muonv2 import log_mhc_matrices_to_wandb
-            from engine_jit_muonv2 import log_mhc_matrices_to_wandb
+            from engine_jit_finetune import log_mhc_matrices_to_wandb
             log_mhc_matrices_to_wandb(model, epoch)
         # Save checkpoint periodically
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
