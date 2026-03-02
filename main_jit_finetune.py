@@ -1,11 +1,10 @@
-
 import argparse
 import datetime
 import numpy as np
 import os
 import time
 from pathlib import Path
-
+import sys
 import torch
 import torch.backends.cudnn as cudnn
 from torch.utils.tensorboard import SummaryWriter
@@ -16,9 +15,9 @@ from util.crop import center_crop_arr
 import util.misc as misc
 
 import copy
-from engine_jit_muonv2 import train_one_epoch, evaluate
+from engine_jit_finetune import train_one_epoch, evaluate
 
-from denoiser_finetune import Denoiser
+from denoiser_finetune import Denoiser   # 修改为 v2 版本
 import zipfile
 import io
 from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
@@ -37,6 +36,8 @@ def get_args_parser():
     parser = argparse.ArgumentParser('JiT', add_help=False)
 
     # architecture
+    parser.add_argument('--num_streams', default=4, type=int,
+                        help='Number of residual streams for mHC architecture')
     parser.add_argument('--model', default='JiT-B/16', type=str, metavar='MODEL',
                         help='Name of the model to train')
     parser.add_argument('--img_size', default=256, type=int, help='Image size')
@@ -147,9 +148,16 @@ def get_args_parser():
 
     parser.add_argument('--finetune', action='store_true',
                         help='Enable finetune mode (loads base JiT model and trains mHC)')
+    parser.add_argument('--full_finetune', action='store_true',
+                        help='If true, train all parameters including backbone. If false, only train mHC.')
     parser.add_argument('--pretrained_path', type=str, default='',
                         help='Path to the pretrained base JiT model checkpoint')
+    parser.add_argument('--use_checkpoint', action='store_true',
+                        help='Enable activation checkpointing to save VRAM')
+    parser.add_argument('--fix_hres_identity', action='store_true',
+                        help='Force H_res to be a fixed Identity matrix (no cross-stream mixing)')
     return parser
+
 class ZipDataset(Dataset):
     def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
         self.image_path = image_path
@@ -252,6 +260,7 @@ def main(args):
 
     # Create denoiser
     model = Denoiser(args)
+    model.net.use_checkpoint = args.use_checkpoint
     print(f"\n[DEBUG CHECK] Model Finetune Mode: {model.net.finetune_mode}")
     if getattr(args, 'finetune', False) and not model.net.finetune_mode:
         raise RuntimeError("CRITICAL ERROR: Args has --finetune, but Model is running in Standard Mode! Check Denoiser.__init__.")
@@ -287,6 +296,13 @@ def main(args):
     # Step 1: 加载预训练权重（优先级最高）
     # ===============================================
     checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
+    # --- [DEBUG START] ---
+    if global_rank == 0:
+        print(f"\n[RESUME DEBUG] args.resume value: '{args.resume}'")
+        print(f"[RESUME DEBUG] Full checkpoint path: '{os.path.abspath(checkpoint_path) if checkpoint_path else 'None'}'")
+        if checkpoint_path:
+            print(f"[RESUME DEBUG] Does file exist? {os.path.exists(checkpoint_path)}")
+    # --- [DEBUG END] ---
     finetune_mode = getattr(args, 'finetune', False)
     finetune_freeze = False  # 默认不冻结
     
@@ -309,87 +325,103 @@ def main(args):
         print(f"✓ Resumed model weights from {args.resume}")
         print(f"✓ Restored EMA states")
         print("="*70 + "\n")
-        del checkpoint
         
         # 【关键修复】即使在 resume 模式，如果 --finetune 也被设置，必须冻结参数！
         finetune_freeze = finetune_mode
 
     elif finetune_mode:
-        # =================================================================
-        # 首次启动微调阶段：加载【预训练骨干】，初始化【待训练 mHC】
-        # =================================================================
-        print("\n" + "="*70)
-        print("[MHC FINETUNE: START]")
-        print("Step 1: Loading optimal backbone weights (Identity Source)...")
-        
+        if global_rank == 0: print("[RESUME DEBUG] Match! Entering Condition: Finetune Init (New Start)")
+        import sys # 确保局部也能用
+        print("\n" + "!"*30 + " [H-MODEL WEIGHT CHECK] " + "!"*30)
         if not os.path.exists(args.pretrained_path):
-            raise ValueError(f"Pretrained backbone path missing: {args.pretrained_path}")
+            raise ValueError(f"Finetune path missing: {args.pretrained_path}")
             
         checkpoint = torch.load(args.pretrained_path, map_location='cpu')
-        
-        # 1. 权重源选择：优先加载 model_ema1 (3.6 FID 的来源)
-        if 'model_ema1' in checkpoint:
-            state_dict = checkpoint['model_ema1']
-            print("✓ Detected 'model_ema1'. Using high-precision weights.")
-        else:
-            state_dict = checkpoint['model']
-            print("! Using standard 'model' weights.")
-        
-        # 2. 名字对齐：为骨干权重补齐 Denoiser 要求的 'net.' 前缀
-        checkpoint_sample_key = list(state_dict.keys())[0]
-        model_sample_key = list(model_without_ddp.state_dict().keys())[0]
-        if model_sample_key.startswith('net.') and not checkpoint_sample_key.startswith('net.'):
-            state_dict = {'net.' + k: v for k, v in state_dict.items()}
+        raw_state_dict = checkpoint.get('model_ema1', checkpoint.get('model', None))
 
-        # 3. 严格保护：过滤掉权重文件中任何可能干扰 mHC 初始化的键
-        filtered_state_dict = {k: v for k, v in state_dict.items() if '.mhc_attn.' not in k and '.mhc_mlp.' not in k}
+        # 自动前缀处理
+        model_keys = list(model_without_ddp.state_dict().keys())
+        ckpt_keys = list(raw_state_dict.keys())
+        state_dict = raw_state_dict
+        if any(k.startswith('net.') for k in model_keys) and not ckpt_keys[0].startswith('net.'):
+            state_dict = {'net.' + k: v for k, v in raw_state_dict.items()}
 
-        # 4. 执行加载：将 3.6 FID 的基因注入当前模型
-        msg = model_without_ddp.load_state_dict(filtered_state_dict, strict=False)
+        # 执行加载
+        msg = model_without_ddp.load_state_dict(state_dict, strict=False)
         
-        # 5. 核心同步：由于采样函数使用 ema_params1，必须立刻将加载好的权重同步过去
-        # 否则你在第 0 步评测时，模型会因为“EMA 还没更新”而跑出随机结果
+        # 【深度排查：谁没加载上？】
+        # 找出那些 既不是 mHC 相关的，又出现在 Missing 列表里的 骨干网络参数
+        backbone_missing = [k for k in msg.missing_keys if '.mhc_' not in k]
+        
+        print(f"✓ Matched keys count: {len(state_dict.keys()) - len(msg.unexpected_keys) if hasattr(msg, 'unexpected_keys') else 'Checked'}")
+        print(f"✓ Total Missing keys: {len(msg.missing_keys)}")
+        print(f"✓ CRITICAL: Missing Backbone keys: {len(backbone_missing)}")
+        
+        if len(backbone_missing) > 0:
+            print("\n[!!!] THE FOLLOWING BACKBONE LAYERS ARE RANDOM (NOT LOADED):")
+            # 打印前 10 个缺失的骨干参数名
+            for k in backbone_missing[:10]:
+                print(f"    - {k}")
+            print(f"    ... and {len(backbone_missing)-10} more.")
+            print("\n[ERROR] Your checkpoint does not match the H-Model architecture (Depth/Dim mismatch).")
+            print("Please verify if you are loading a JiT-B checkpoint into a JiT-H model.")
+            sys.exit(1)
+
+        # 同步 EMA
         model_without_ddp.ema_params1 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
         model_without_ddp.ema_params2 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
         
-        # 验证：检查 mHC 是否保持了你设定的极端退化值 (如 20.0 或 100.0)
-        sample_mhc = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
-        print(f"✓ Backbone loaded. mHC Initial Alpha: {sample_mhc.data[0,0].item():.2f} (Identity Check)")
-        print(f"✓ EMA buffers synchronized with pretrained backbone.")
-        print("="*70 + "\n")
-        
-        del checkpoint
-        # 触发接下来的 Step 2 冻结逻辑，确保只训练 mHC
+        print("✓ H-Model Identity path verified. Backbone 100% loaded.")
+        print("!"*70 + "\n")
         finetune_freeze = True
-
-    else:
-        # 3. 从头全量训练
-        print("\n[Training from scratch - no checkpoint loaded]")
-        print("\n[Training from scratch - no checkpoint loaded]")
-        finetune_freeze = False
 
     # Step 2: 冻结参数（微调模式）
     if finetune_freeze:
-        print("\n" + "="*70)
-        print("[PARAM FREEZING] Freezing base JiT backbone, keeping mHC trainable...")
-        frozen_params = 0
-        trainable_params = 0
-        trained_param_names = []
-        
-        for name, param in model_without_ddp.named_parameters():
-            # 【精确的过滤逻辑】
-            # mHC 模块在 JiTBlock 中被命名为 mhc_attn 和 mhc_mlp
-            if '.mhc_attn.' in name or '.mhc_mlp.' in name:
+        if getattr(args, 'full_finetune', False):
+            print("\n" + "="*70)
+            print("[FULL FINETUNE MODE] All parameters are set to TRAINABLE.")
+            for param in model_without_ddp.parameters():
                 param.requires_grad = True
-                trainable_params += param.numel()
-                trained_param_names.append(name)
-            else:
-                param.requires_grad = False
-                frozen_params += param.numel()
+            print("="*70 + "\n")
+        else:
+            print("\n" + "="*70)
+            print("[PARAM FREEZING] Freezing base JiT backbone, keeping mHC trainable...")
+            frozen_params = 0
+            trainable_params = 0
+            trained_param_names = []
+            
+            for name, param in model_without_ddp.named_parameters():
+                # 【精确的过滤逻辑】
+                # mHC 模块在 JiTBlock 中被命名为 mhc_attn 和 mhc_mlp
+                if '.mhc_attn.' in name or '.mhc_mlp.' in name:
+                    param.requires_grad = True
+                    trainable_params += param.numel()
+                    trained_param_names.append(name)
+                else:
+                    param.requires_grad = False
+                    frozen_params += param.numel()
+            
+            print(f"✓ Frozen backbone parameters:    {frozen_params / 1e6:.2f} M")
+            print(f"✓ Trainable mHC parameters:      {trainable_params / 1e6:.2f} M")
+            print("="*70 + "\n")
+    if global_rank == 0:
+        try:
+            # 获取第 0 个 block 的 mHC_attn 中的 static_alpha 参数
+            sample_mhc_param = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
+            
+            # static_alpha 的形状是 [S_fracs, Mix_fracs]
+            # 根据代码，Mix_fracs = 输入视图数(通常1) + S_fracs
+            # 所以行数就是流数 S (假设 num_fracs = 1)
+            num_streams_in_model = sample_mhc_param.shape[0]
+            
+            print("\n" + "★"*50)
+            print("[mHC ARCHITECTURE CHECK]")
+            print(f"-> Target Number of Streams (n) = {num_streams_in_model}")
+            print(f"-> Static Alpha Shape: {list(sample_mhc_param.shape)}")
         
-        print(f"✓ Frozen backbone parameters:    {frozen_params / 1e6:.2f} M")
-        print(f"✓ Trainable mHC parameters:      {trainable_params / 1e6:.2f} M")
-        print("="*70 + "\n")
+            
+        except Exception as e:
+            print(f"\n[WARNING] Could not extract mHC streams info: {e}\n")
 
     # 最后再打印总的可训练参数
     print("Model =", model)
@@ -438,9 +470,16 @@ def main(args):
     # ===============================================
     # Step 4: 加载优化器状态（仅在断点续训时）
     # ===============================================
-    if checkpoint_path and os.path.exists(checkpoint_path) and not finetune_freeze:
-        # 只在断点续训模式加载优化器
-        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        # --- [DEBUG START] ---
+    if global_rank == 0:
+        has_checkpoint_obj = 'checkpoint' in locals()
+        print(f"\n[STEP 4 DEBUG] Path exists: {os.path.exists(checkpoint_path) if checkpoint_path else 'N/A'}")
+        print(f"[STEP 4 DEBUG] Checkpoint object in memory: {has_checkpoint_obj}")
+        if has_checkpoint_obj:
+            print(f"[STEP 4 DEBUG] Keys in checkpoint: {checkpoint.keys()}")
+    # --- [DEBUG END] ---
+    if checkpoint_path and os.path.exists(checkpoint_path) and 'checkpoint' in locals():
+        # 如果进入了这里，说明 Step 1 已经把数据读进内存里的 checkpoint 变量了
         if 'optimizer' in checkpoint and 'epoch' in checkpoint:
             if isinstance(optimizer, list):
                 if isinstance(checkpoint.get('optimizer'), list):
@@ -451,9 +490,14 @@ def main(args):
             else:
                 optimizer.load_state_dict(checkpoint['optimizer'])
                 print(f"✓ Loaded optimizer state")
+            
+            # 恢复 Epoch 计数
             args.start_epoch = checkpoint.get('epoch', 0) + 1
             print(f"✓ Resuming from epoch {args.start_epoch}")
+        
+        # 【重要】在这里执行最终的内存清理
         del checkpoint
+        print("✓ Checkpoint object cleared from memory.")
     
     # Evaluate generation
     if args.evaluate_gen:
@@ -472,7 +516,10 @@ def main(args):
             data_loader_train.sampler.set_epoch(epoch)
 
         train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args)
-
+        if global_rank == 0 and args.use_wandb and wandb.run is not None:
+            # 你需要在文件顶部：from engine_jit_muonv2 import log_mhc_matrices_to_wandb
+            from engine_jit_muonv2 import log_mhc_matrices_to_wandb
+            log_mhc_matrices_to_wandb(model, epoch)
         # Save checkpoint periodically
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
             misc.save_model(

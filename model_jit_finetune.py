@@ -1,6 +1,5 @@
-
 #---------------------------------------------------------
-# mHCv2
+# mHCv2 (with rank monitoring)
 #---------------------------------------------------------
 from __future__ import annotations
 from typing import Callable
@@ -16,7 +15,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from einops import rearrange, repeat, reduce, einsum
 from einops.layers.torch import Rearrange, Reduce
-
+from torch.utils.checkpoint import checkpoint
 """
 ein notation:
 b - batch
@@ -236,6 +235,7 @@ class ManifoldConstrainedHyperConnections(Module):
         num_dynamic_alpha_proposals = 1,
         use_triton_sinkhorn = False,
         finetune_mode = False,
+        fix_hres_identity = False, # <--- 接收参数
     ):
         """
         Appendix J, Algorithm2 in - https://arxiv.org/abs/2409.19606
@@ -244,6 +244,7 @@ class ManifoldConstrainedHyperConnections(Module):
 
         self.branch = branch
         self.finetune_mode = finetune_mode
+        self.fix_hres_identity = fix_hres_identity # <--- 保存参数
         # frac-connections paper - num_fracs > 1 will be the `m` in their paper https://arxiv.org/abs/2503.14125
 
         assert num_fracs >= 1
@@ -273,6 +274,8 @@ class ManifoldConstrainedHyperConnections(Module):
         num_input_views_fracs = num_input_views * num_fracs
 
         self.num_fracs = num_fracs
+        self.num_input_views_fracs = num_input_views_fracs   # store for later use
+        self.num_residual_streams_fracs = num_residual_streams_fracs
 
         # width num residual streams
 
@@ -311,35 +314,31 @@ class ManifoldConstrainedHyperConnections(Module):
         # =================================================================
         if self.finetune_mode:
             with torch.no_grad():
-                # 1. H_pre: 初始化为强偏置的 1.0
-                # 使用 6.0 确保初始状态 99.7% 接近原模型，同时保留足够的梯度用于学习
+                # 1. H_pre: 。 
                 self.static_alpha.data[:, :num_input_views_fracs].fill_(6.0)
                 
-                # 2. H_res: 初始化为平滑单位阵 I
-                # 对角线 6.0，其余 -6.0。经过 Sinkhorn 迭代后会形成非常干净的 Identity 状态
+                # 2. H_res: 
                 self.static_alpha.data[:, num_input_views_fracs:].fill_(-6.0)
                 S_total = num_residual_streams * num_fracs
                 self.static_alpha.data[:, num_input_views_fracs:].view(S_total, S_total).diagonal().fill_(6.0)
                 
                 # 3. H_post: 严格数学对齐 (1/n 缩放)
-                # 这个值不需要极端化，因为它本身就处于 Sigmoid 的高梯度区
+                # 这一步计算结果是精确的，直接保留原公式。
                 if add_branch_out_to_residual:
                     target_sigmoid = 1.0 / (2.0 * num_residual_streams)
                     init_beta_val = math.log(target_sigmoid / (1.0 - target_sigmoid))
                     self.static_beta.data.fill_(init_beta_val)
                 
-                # 4. 恢复动态路径的学习能力
-                # 将缩放因子设为 0.01 (1e-2)，允许模型在训练初期就开始感知输入特征并调整路径
+
                 self.pre_branch_scale.data.fill_(0.01)
                 self.residual_scale.data.fill_(0.01)
                 if add_branch_out_to_residual:
                     self.h_post_scale.data.fill_(0.01)
                 
-                # 5. 【关键】注入随机噪声，打破多流对称性
-                # 这 0.02 的噪声是“进化种子”，它让 4 个流在训练第一步就开始分化
                 self.static_alpha.data.add_(torch.randn_like(self.static_alpha.data) * 0.02)
                 if add_branch_out_to_residual:
                     self.static_beta.data.add_(torch.randn_like(self.static_beta.data) * 0.02)
+        # =================================================================
         # =================================================================
         # Hres constraint related
         # by default is sinkhorn
@@ -385,11 +384,16 @@ class ManifoldConstrainedHyperConnections(Module):
             fn = getattr(self.branch, forward_method_name)
             setattr(self, forward_method_name, fn)
 
+        # === Added for rank monitoring ===
+        self.last_alpha_residual = None
+
     def width_connection(
         self,
         residuals
     ):
         streams, fracs = self.num_residual_streams, self.num_fracs
+        num_input_views_fracs = self.num_input_views_fracs
+        num_residual_streams_fracs = self.num_residual_streams_fracs
 
         residuals = self.residual_transform(residuals)
 
@@ -424,13 +428,42 @@ class ManifoldConstrainedHyperConnections(Module):
 
         # the alpha is now split and "manifold constrained" with sinkhorn and sigmoid
 
-        alpha_pre, alpha_residual = alpha[..., :self.num_input_views * self.num_fracs], alpha[..., self.num_input_views * self.num_fracs:]
+        alpha_pre, alpha_residual = alpha[..., :num_input_views_fracs], alpha[..., num_input_views_fracs:]
 
         alpha_pre = alpha_pre.sigmoid()
 
-        alpha_residual = self.residual_mix_constraint_fn(alpha_residual)
+        # =====================================================================
+        # [核心修改]：拦截 H_res，如果是固定模式，则丢弃网络输出，强制替换为单位阵
+        # =====================================================================
+        if getattr(self, 'fix_hres_identity', False):
+            # 1. 生成一个纯净的、没有梯度的单位矩阵 I
+            eye_mat = torch.eye(num_residual_streams_fracs, device=alpha.device, dtype=alpha.dtype)
+            
+            # 2. 直接将单位阵扩展(广播)成与 alpha_residual 相同的多维形状 (p, batch, seq, M, M)
+            # 这步极其安全，直接覆盖掉了刚才网络算出来的 alpha_residual
+            alpha_residual = eye_mat.expand_as(alpha_residual)
+        else:
+            # 正常模式：跑原来的 Sinkhorn 约束
+            alpha_residual = self.residual_mix_constraint_fn(alpha_residual)
+        # =====================================================================
 
         alpha = cat((alpha_pre, alpha_residual), dim = -1)
+
+        # === Store H_res for rank monitoring (take first proposal, first batch, first token) ===
+        with torch.no_grad():
+            # 1. 保存 H_res
+            h_res = alpha[..., num_input_views_fracs:].detach().clone()  # (p, batch, seq, m, m)
+            if h_res.dim() >= 4:
+                self.last_alpha_residual = h_res[0, 0, 0]   # shape (m, m)
+            else:
+                self.last_alpha_residual = h_res
+                
+            # 2. 保存 H_pre
+            h_pre = alpha_pre.detach().clone() # (p, batch, seq, m, input_views)
+            if h_pre.dim() >= 4:
+                self.last_alpha_pre = h_pre[0, 0, 0] # shape (m, input_views)
+            else:
+                self.last_alpha_pre = h_pre
 
         if self.has_dynamic_alpha_proposals:
             alpha = reduce(alpha, 'p ... -> ...', 'mean')
@@ -451,6 +484,14 @@ class ManifoldConstrainedHyperConnections(Module):
             beta = dynamic_beta + self.static_beta.float()
 
             beta = beta.sigmoid() * 2 # for "H_post" manifold constraint
+            # === 新增：保存 H_post 矩阵 ===
+            with torch.no_grad():
+                h_post = beta.detach().clone() # shape: (batch, seq, s, f)
+                if h_post.dim() >= 3:
+                    self.last_beta_post = h_post[0, 0] # shape (s, f)
+                else:
+                    self.last_beta_post = h_post
+            # ==============================
 
         mix_h = einsum(alpha, residuals.float(), '... s f tf, ... s f d -> ... tf d')
 
@@ -774,7 +815,7 @@ class FinalLayer(nn.Module):
 
 class JiTBlock(nn.Module):
     def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, attn_drop=0.0, proj_drop=0.0, 
-                 num_streams=4, layer_index=0, finetune_mode=False):
+                 num_streams=4, layer_index=0, finetune_mode=False, fix_hres_identity=False):
         super().__init__()
         self.norm1 = RMSNorm(hidden_size, eps=1e-6)
         self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, qk_norm=True,
@@ -793,14 +834,16 @@ class JiTBlock(nn.Module):
             dim=hidden_size,
             layer_index=layer_index * 2, 
             dropout=proj_drop,
-            finetune_mode=finetune_mode # <--- 传入
+            finetune_mode=finetune_mode, # <--- 传入
+            fix_hres_identity=fix_hres_identity # <--- 传入
         )
         self.mhc_mlp = ManifoldConstrainedHyperConnections(
             num_residual_streams=num_streams,
             dim=hidden_size,
             layer_index=layer_index * 2 + 1,
             dropout=proj_drop,
-            finetune_mode=finetune_mode # <--- 传入
+            finetune_mode=finetune_mode, # <--- 传入
+            fix_hres_identity=fix_hres_identity # <--- 传入
         )
 
     @torch.compile
@@ -861,7 +904,8 @@ class JiT(nn.Module):
         in_context_len=32,
         in_context_start=8,
         num_streams=4, # 默认流数
-        finetune_mode=False
+        finetune_mode=False,
+        fix_hres_identity=False # <--- 新增
     ):
         super().__init__()
         self.num_streams = num_streams # 保存流数
@@ -875,6 +919,8 @@ class JiT(nn.Module):
         self.in_context_start = in_context_start
         self.num_classes = num_classes
         self.finetune_mode = finetune_mode
+        self.use_checkpoint = False # <--- 添加这一行，默认关闭
+        self.fix_hres_identity = fix_hres_identity # <--- 新增
         # time and class embed
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size)
@@ -912,6 +958,7 @@ class JiT(nn.Module):
                      proj_drop=proj_drop if (depth // 4 * 3 > i >= depth // 4) else 0.0,
                      # === 传递参数 ===
                      finetune_mode=self.finetune_mode,
+                     fix_hres_identity=self.fix_hres_identity, # <--- 传给 Block
                      num_streams=num_streams,
                      layer_index=i)
             for i in range(depth)
@@ -1023,19 +1070,39 @@ class JiT(nn.Module):
         x = self.expand_fn(x) 
 
         for i, block in enumerate(self.blocks):
-            # in-context
+            # 1. In-context 拼接逻辑 (保持不变，在计算 Block 之前处理)
             if self.in_context_len > 0 and i == self.in_context_start:
                 in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
                 in_context_tokens += self.in_context_posemb
                 
-                # === 注意：In-context token 也需要扩展以匹配多流 x ===
+                # === 配合多流：扩展 In-context tokens ===
                 in_context_tokens = self.expand_fn(in_context_tokens)
-                
                 x = torch.cat([in_context_tokens, x], dim=1)
             
-            x = block(x, c, self.feat_rope if i < self.in_context_start else self.feat_rope_incontext)
+            # 2. 确定当前层使用的旋转位置编码 (RoPE)
+            current_rope = self.feat_rope if i < self.in_context_start else self.feat_rope_incontext
 
-        x = x[:, self.in_context_len:]
+            # 3. 使用激活重算运行 Block
+            if self.use_checkpoint and self.training:
+                # 使用 checkpoint 包装当前 Block
+                # block: 当前的 JiTBlock 层
+                # x: 包含(或不包含) in-context tokens 的多流输入
+                # c: 时间+类别的 embedding
+                # current_rope: 对应的旋转编码对象
+                x = checkpoint(
+                    block, 
+                    x, 
+                    c, 
+                    current_rope, 
+                    use_reentrant=False # 必须设为 False 以支持非 Tensor 输入(rope)和编译优化
+                )
+            else:
+                # 正常模式 (或评测模式)
+                x = block(x, c, current_rope)
+
+        # 4. 循环结束后，切片还原 (移除 In-context tokens)
+        if self.in_context_len > 0:
+            x = x[:, self.in_context_len:]
 
         # === 核心修改：收缩流 ===
         # [(B*S), L, D] -> [B, L, D] (Sum reduction by default in mHCv2)

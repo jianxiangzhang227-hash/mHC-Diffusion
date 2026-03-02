@@ -18,7 +18,78 @@ try:
     WANDB_AVAILABLE = True
 except ImportError:
     WANDB_AVAILABLE = False
+import torch
+import numpy as np
+import io
+from PIL import Image, ImageDraw
 
+def log_mhc_matrices_to_wandb(model, epoch):
+    """
+    零依赖版本：不使用 pandas, matplotlib, seaborn。
+    只使用 PIL 将所有层的 H_res 矩阵拼成一张长图。
+    """
+    if wandb.run is None: return
+    
+    try:
+        # 1. 穿透 DDP 获取模型块
+        m = model.module if hasattr(model, 'module') else model
+        blocks = m.net.blocks
+        num_layers = len(blocks)
+        
+        # 2. 设置绘图参数
+        cell_size = 40  # 每个方格的大小
+        gap = 10        # 层与层之间的间隔
+        # 假设 n=2 或 n=4，获取矩阵宽度
+        sample_mat = blocks[0].mhc_attn.last_alpha_residual.detach().cpu().float().numpy()
+        n = sample_mat.shape[0]
+        
+        img_w = n * cell_size + 100  # 加宽一点留给文字标签
+        img_h = (n * cell_size + gap) * num_layers
+        
+        # 3. 创建空白画布
+        canvas = Image.new('RGB', (img_w, img_h), (255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        
+        for i, block in enumerate(blocks):
+            mhc = block.mhc_attn
+            if not hasattr(mhc, 'last_alpha_residual'): continue
+            
+            # 提取矩阵并转为 Numpy
+            mat = mhc.last_alpha_residual.detach().cpu().float().numpy()
+            y_offset = i * (n * cell_size + gap)
+            
+            # 画每一层的标题
+            draw.text((n * cell_size + 10, y_offset + 5), f"Layer {i}", fill=(0,0,0))
+            
+            # 遍历矩阵画方块
+            for r in range(n):
+                for c in range(n):
+                    val = float(mat[r, c])
+                    # 简单的颜色映射：对角线(1.0)是蓝色，0.0是白色
+                    # 颜色值 0-255
+                    color_val = int(min(max(val * 255, 0), 255))
+                    color = (255 - color_val, 255 - color_val, 255) # 越接近1越蓝
+                    
+                    x0, y0 = c * cell_size, y_offset + r * cell_size
+                    x1, y1 = x0 + cell_size, y0 + cell_size
+                    
+                    # 画色块
+                    draw.rectangle([x0, y0, x1, y1], fill=color, outline=(200, 200, 200))
+                    # 在方块里写字 (简易版数值展示)
+                    draw.text((x0 + 5, y0 + 15), f"{val:.2f}", fill=(0,0,0) if val < 0.5 else (255,255,255))
+
+        # 4. 转换并上传
+        buf = io.BytesIO()
+        canvas.save(buf, format='PNG')
+        buf.seek(0)
+        
+        wandb.log({
+            "mHC_Evolution/H_res_All_Layers": wandb.Image(Image.open(buf), caption=f"Step 20 Init Check"),
+        })
+        print(">>> [WANDB] Successfully uploaded mHC matrices image using PIL.")
+
+    except Exception as e:
+        print(f"[WANDB PIL WARNING] Failed to log matrices: {e}")
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, 
                     log_writer=None, args=None):
@@ -75,7 +146,15 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
         torch.cuda.synchronize()
 
         model_without_ddp.update_ema()
-
+        # ==============================================================
+        # [精准位置]：仅在整个训练的第 20 步执行一次
+        # ==============================================================
+        if epoch == 0 and data_iter_step == 20:
+            if wandb.run is not None and misc.get_rank() == 0:
+                print(">>> [WANDB] Logging INITIAL mHC matrices at Step 20...")
+                # 调用之前的绘图函数
+                log_mhc_matrices_to_wandb(model, epoch)
+        # ==============================================================
         metric_logger.update(loss=loss_value)
         if isinstance(optimizer, list):
             lr = optimizer[0].param_groups[0]["lr"]  # Muon的lr

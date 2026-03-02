@@ -148,3 +148,8 @@ ORCD Seed Fund Grants for supporting GPU resources.
 ### Contact
 
 If you have any questions, feel free to contact me through email (tianhong@mit.edu). Enjoy!
+
+# pip 
+pip install git+https://github.com/kellerjordan/muon.git
+pip install six
+pip install wandb
