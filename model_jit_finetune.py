@@ -241,7 +241,22 @@ class ManifoldConstrainedHyperConnections(Module):
         Appendix J, Algorithm2 in - https://arxiv.org/abs/2409.19606
         """
         super().__init__()
-
+        # =====================================================================
+        # [新增初始化：快照缓冲区声明]
+        # 预先声明这些属性为 None，防止在第一次前向传播前被访问时触发崩溃
+        # =====================================================================
+        # Alpha 相关的 3 种状态
+        self.last_alpha_pre_static = None
+        self.last_alpha_residual_static = None
+        self.last_dynamic_alpha_adj = None
+        self.last_alpha_pre = None
+        self.last_alpha_residual = None
+        
+        if add_branch_out_to_residual:
+            self.last_beta_post_static = None
+            self.last_dynamic_beta_adj = None
+            self.last_beta_post = None
+        # =====================================================================
         self.branch = branch
         self.finetune_mode = finetune_mode
         self.fix_hres_identity = fix_hres_identity # <--- 保存参数
@@ -384,8 +399,6 @@ class ManifoldConstrainedHyperConnections(Module):
             fn = getattr(self.branch, forward_method_name)
             setattr(self, forward_method_name, fn)
 
-        # === Added for rank monitoring ===
-        self.last_alpha_residual = None
 
     def width_connection(
         self,
@@ -446,24 +459,24 @@ class ManifoldConstrainedHyperConnections(Module):
             # 正常模式：跑原来的 Sinkhorn 约束
             alpha_residual = self.residual_mix_constraint_fn(alpha_residual)
         # =====================================================================
-
-        alpha = cat((alpha_pre, alpha_residual), dim = -1)
-
-        # === Store H_res for rank monitoring (take first proposal, first batch, first token) ===
+        # === [修正版：一站式保存 Alpha 的 3 种状态，确保兼容与 3x3 绘图] ===
+        # =====================================================================
+        # === [核心修复：Alpha 抓取逻辑] ===
         with torch.no_grad():
-            # 1. 保存 H_res
-            h_res = alpha[..., num_input_views_fracs:].detach().clone()  # (p, batch, seq, m, m)
-            if h_res.dim() >= 4:
-                self.last_alpha_residual = h_res[0, 0, 0]   # shape (m, m)
-            else:
-                self.last_alpha_residual = h_res
+            # 兼容性部分：始终抓取最终值，用于 Rank 监控，不卡编译
+            self.last_alpha_pre = alpha_pre.detach().clone()[0, 0, 0]
+            self.last_alpha_residual = alpha_residual.detach().clone()[0, 0, 0]
+
+            # 分析性部分：仅在 evaluate/generate 时运行，彻底避开编译卡顿
+            if not self.training:
+                # 第一列：纯静态基准 (Sigmoid / Sinkhorn)
+                self.last_alpha_pre_static = torch.sigmoid(self.static_alpha[:, :num_input_views_fracs]).detach().clone()
+                res_static_logits = self.static_alpha[:, num_input_views_fracs:].unsqueeze(0)
+                self.last_alpha_residual_static = self.residual_mix_constraint_fn(res_static_logits).detach().clone()[0]
                 
-            # 2. 保存 H_pre
-            h_pre = alpha_pre.detach().clone() # (p, batch, seq, m, input_views)
-            if h_pre.dim() >= 4:
-                self.last_alpha_pre = h_pre[0, 0, 0] # shape (m, input_views)
-            else:
-                self.last_alpha_pre = h_pre
+                # 第二列：动态偏移量 (这就是模型针对图片的实时调整，已经乘过一次 scale 了，不要再乘)
+                self.last_dynamic_alpha_adj = dynamic_alpha.detach().clone()[0, 0, 0]
+        alpha = cat((alpha_pre, alpha_residual), dim = -1)
 
         if self.has_dynamic_alpha_proposals:
             alpha = reduce(alpha, 'p ... -> ...', 'mean')
@@ -478,20 +491,25 @@ class ManifoldConstrainedHyperConnections(Module):
 
         if self.add_branch_out_to_residual:
             dc_weight = normed @ self.dynamic_beta_fn.float()
-
-            dynamic_beta = dc_weight * self.h_post_scale.float()
-
+            # 注意：这里的 dynamic_beta 已经是乘过 scale 的真实偏移量了
+            dynamic_beta = dc_weight * self.h_post_scale.float() 
             beta = dynamic_beta + self.static_beta.float()
+            beta = beta.sigmoid() * 2
 
-            beta = beta.sigmoid() * 2 # for "H_post" manifold constraint
-            # === 新增：保存 H_post 矩阵 ===
+            # === [核心修复：Beta 抓取逻辑] ===
             with torch.no_grad():
-                h_post = beta.detach().clone() # shape: (batch, seq, s, f)
-                if h_post.dim() >= 3:
-                    self.last_beta_post = h_post[0, 0] # shape (s, f)
-                else:
-                    self.last_beta_post = h_post
-            # ==============================
+                # 兼容性部分：始终抓取
+                self.last_beta_post = beta.detach().clone()[0, 0]
+
+                # 分析性部分
+                if not self.training:
+                    # 第一列：纯静态基准
+                    self.last_beta_post_static = (torch.sigmoid(self.static_beta) * 2).detach().clone()
+                    
+                    # 第二列：动态偏移量 (修正点：移除多余的乘法！)
+                    # 直接存上面的 dynamic_beta，它代表了对 Logit 的真实加成
+                    self.last_dynamic_beta_adj = dynamic_beta.detach().clone()[0, 0]
+            # =================================
 
         mix_h = einsum(alpha, residuals.float(), '... s f tf, ... s f d -> ... tf d')
 

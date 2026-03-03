@@ -22,87 +22,82 @@ import torch
 import numpy as np
 import io
 from PIL import Image, ImageDraw
-
-def log_mhc_matrices_to_wandb(model, epoch):
+def log_mhc_matrices_to_wandb(model, epoch, is_eval=False):
     if wandb.run is None: return
-    
     try:
-        # 获取模型块
+        from PIL import ImageFont
         m = model.module if hasattr(model, 'module') else model
         blocks = m.net.blocks
         num_layers = len(blocks)
+        cell_size, gap_m, gap_group = 70, 50, 120  # 大幅提升cell_size
+        n = blocks[0].mhc_attn.num_residual_streams
         
-        # 绘图配置
-        cell_size = 40
-        gap_w = 40  
-        gap_h = 10  
-        
-        # 探测矩阵维度 (n)
-        sample_mhc = blocks[0].mhc_attn
-        n = sample_mhc.num_residual_streams
-        
-        # 画布总宽
-        img_w = (n + n + 1) * cell_size + gap_w * 3 + 120
-        img_h = (n * cell_size + gap_h) * num_layers + 60
-        
-        canvas = Image.new('RGB', (img_w, img_h), (255, 255, 255))
+        group_w = (n * 3) * cell_size + gap_m * 3
+        img_w = group_w * 2 + gap_group + 200
+        layer_h = (n * 3) * cell_size + gap_m * 3
+        total_h = layer_h * num_layers + 180
+
+        canvas = Image.new('RGB', (img_w, total_h), (255, 255, 255))
         draw = ImageDraw.Draw(canvas)
-        
+
+        # 尝试加载更大字体，失败则用默认
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
+            font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
+        except:
+            font = ImageFont.load_default()
+            font_title = font
+
+        mode_str = "EVAL_MODE" if is_eval else "TRAIN_MODE"
+        draw.text((20, 20), f"mHC FULL DEEP ANALYSIS - {mode_str} - Epoch {epoch}", fill=(0,0,0), font=font_title)
+        draw.text((100, 55), "--- ATTENTION MHC ROUTING ---", fill=(0,0,255), font=font_title)
+        draw.text((100 + group_w + gap_group, 55), "--- MLP MHC ROUTING ---", fill=(255,0,0), font=font_title)
+
         for i, block in enumerate(blocks):
-            mhc = block.mhc_attn
-            y_off = i * (n * cell_size + gap_h) + 40
-            
-            # --- 列 1: H_pre [n, 1] ---
-            if hasattr(mhc, 'last_alpha_pre'):
-                mat_pre = mhc.last_alpha_pre.cpu().float().numpy()
-                x_start = 20
-                for r in range(mat_pre.shape[0]):
-                    for c in range(mat_pre.shape[1]):
-                        v = float(mat_pre[r, c])
-                        color = (255 - int(v*200), 255 - int(v*100), 255)
-                        x0, y0 = x_start + c*cell_size, y_off + r*cell_size
-                        draw.rectangle([x0, y0, x0+cell_size, y0+cell_size], fill=color, outline=(200,200,200))
-                        # 【修复】坐标增加 c*cell_size
-                        draw.text((x0+5, y0+12), f"{v:.2f}", fill=(0,0,0))
-            
-            # --- 列 2: H_res [n, n] ---
-            if hasattr(mhc, 'last_alpha_residual'):
-                mat_res = mhc.last_alpha_residual.cpu().float().numpy()
-                x_start = 20 + 1*cell_size + gap_w
-                for r in range(mat_res.shape[0]):
-                    for c in range(mat_res.shape[1]):
-                        v = float(mat_res[r, c])
-                        # 绿色系映射：值越大越绿
-                        color = (255 - int(v*255), 255, 255 - int(v*255))
-                        x0, y0 = x_start + c*cell_size, y_off + r*cell_size
-                        draw.rectangle([x0, y0, x0+cell_size, y0+cell_size], fill=color, outline=(200,200,200))
-                        # 【修复】关键修复点：这里的文字坐标必须包含 c*cell_size
-                        # 增加颜色反转逻辑：高亮度方块用黑字，低亮度用白字
-                        txt_color = (255,255,255) if v > 0.7 else (0,0,0)
-                        draw.text((x0+5, y0+12), f"{v:.2f}", fill=txt_color)
+            y_base = 120 + i * layer_h
+            draw.text((10, y_base + layer_h//2), f"L{i}", fill=(0,0,0), font=font_title)
 
-            # --- 列 3: H_post [n, 1] ---
-            if hasattr(mhc, 'last_beta_post'):
-                mat_post = mhc.last_beta_post.cpu().float().numpy()
-                x_start = 20 + 1*cell_size + gap_w + n*cell_size + gap_w
-                for r in range(mat_post.shape[0]):
-                    v = float(mat_post[r, 0]) if mat_post.ndim > 1 else float(mat_post[r])
-                    color = (255, 255 - int(v*150), 255 - int(v*150))
-                    x0, y0 = x_start, y_off + r*cell_size
-                    draw.rectangle([x0, y0, x0+cell_size, y0+cell_size], fill=color, outline=(200,200,200))
-                    draw.text((x0+5, y0+12), f"{v:.2f}", fill=(0,0,0))
+            for g_idx, mhc in enumerate([block.mhc_attn, block.mhc_mlp]):
+                group_x_off = 80 + g_idx * (group_w + gap_group)
 
-            draw.text((img_w - 90, y_off + 15), f"Layer {i}", fill=(100,100,100))
+                mats = [
+                    [mhc.last_alpha_pre_static, mhc.last_dynamic_alpha_adj[:, :1], mhc.last_alpha_pre],
+                    [mhc.last_alpha_residual_static, mhc.last_dynamic_alpha_adj[:, 1:], mhc.last_alpha_residual],
+                    [mhc.last_beta_post_static, mhc.last_dynamic_beta_adj, mhc.last_beta_post]
+                ]
 
-        # 上传
+                for row in range(3):
+                    for col in range(3):
+                        if mats[row][col] is None: continue
+                        mat = mats[row][col].cpu().float().numpy()
+
+                        x_off = group_x_off + col * (n * cell_size + gap_m)
+                        y_off = y_base + row * (n * cell_size + gap_m // 2)
+
+                        c_count = mat.shape[1] if mat.ndim > 1 else 1
+
+                        for r in range(n):
+                            for c in range(c_count):
+                                v = float(mat[r, c]) if mat.ndim > 1 else float(mat[r])
+                                if g_idx == 0:
+                                    color = (255 - int(min(abs(v)*255, 255)), 255, 255 - int(min(abs(v)*100, 255)))
+                                else:
+                                    color = (255, 255 - int(min(abs(v)*150, 255)), 255 - int(min(abs(v)*150, 255)))
+
+                                x0 = x_off + c * cell_size
+                                y0 = y_off + r * cell_size
+                                draw.rectangle([x0, y0, x0+cell_size, y0+cell_size], fill=color, outline=(180,180,180))
+                                draw.text((x0 + 6, y0 + cell_size//2 - 8), f"{v:.4f}", fill=(0,0,0), font=font)
+
         buf = io.BytesIO()
         canvas.save(buf, format='PNG')
         buf.seek(0)
-        wandb.log({"mHC_Evolution/H_Pre_Res_Post_Corrected": wandb.Image(Image.open(buf), caption=f"Epoch {epoch} Step 20 Matrix Check")})
-        print(">>> [WANDB] Corrected Matrix Grid uploaded.")
+        prefix = "Evaluation" if is_eval else "Evolution"
+        wandb.log({f"mHC_{prefix}/Full_Attn_MLP_3x3": wandb.Image(Image.open(buf), caption=f"Epoch {epoch} Full Snapshot")})
+        print(f">>> [WANDB] Full Layer Attn+MLP matrices uploaded.")
 
     except Exception as e:
-        print(f"[WANDB PIL WARNING] Failed: {e}")
+        print(f"Plot Error: {e}")
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, 
                     log_writer=None, args=None):
@@ -159,15 +154,6 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
         torch.cuda.synchronize()
 
         model_without_ddp.update_ema()
-        # ==============================================================
-        # [精准位置]：仅在整个训练的第 20 步执行一次
-        # ==============================================================
-        if epoch == 0 and data_iter_step == 20:
-            if wandb.run is not None and misc.get_rank() == 0:
-                print(">>> [WANDB] Logging INITIAL mHC matrices at Step 20...")
-                # 调用之前的绘图函数
-                log_mhc_matrices_to_wandb(model, epoch)
-        # ==============================================================
         metric_logger.update(loss=loss_value)
         if isinstance(optimizer, list):
             lr = optimizer[0].param_groups[0]["lr"]  # Muon的lr
@@ -272,6 +258,15 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
             sampled_images = model_without_ddp.generate(labels_gen)
 
+        # ==============================================================
+        # [关键新增]：在评测的第一个 Batch 结束后，保存 3x3 矩阵全景图
+        # ==============================================================
+        # 仅在生成第一个 Batch 结束后上传 3x3 矩阵
+        if i == 0 and misc.get_rank() == 0:
+            print(">>> [EVAL] Capturing mHC 3x3 Matrix Panorama...")
+            # 这里的 model_without_ddp 已经包含了 evaluate 过程中产生的所有 mHC 属性
+            log_mhc_matrices_to_wandb(model_without_ddp, epoch, is_eval=True)
+        # ==============================================================
         torch.distributed.barrier()
 
         # denormalize images

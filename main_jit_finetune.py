@@ -156,6 +156,10 @@ def get_args_parser():
                         help='Enable activation checkpointing to save VRAM')
     parser.add_argument('--fix_hres_identity', action='store_true',
                         help='Force H_res to be a fixed Identity matrix (no cross-stream mixing)')
+    parser.add_argument('--train_static_only', action='store_true',
+                        help='Only train static mHC parameters (static_alpha/beta).')
+    parser.add_argument('--train_dynamic_only', action='store_true',
+                        help='Only train dynamic mHC parameters (dynamic_alpha_fn/beta_fn and scales).')
     return parser
 
 class ZipDataset(Dataset):
@@ -375,35 +379,79 @@ def main(args):
         print("!"*70 + "\n")
         finetune_freeze = True
 
-    # Step 2: 冻结参数（微调模式）
+# Step 2: 冻结参数（微调模式）
     if finetune_freeze:
-        if getattr(args, 'full_finetune', False):
-            print("\n" + "="*70)
+        # 获取模式开关
+        ft_static = getattr(args, 'train_static_only', False)
+        ft_dynamic = getattr(args, 'train_dynamic_only', False)
+        is_full = getattr(args, 'full_finetune', False)
+
+        # 模式冲突处理：如果两个都加，默认训练全部 mHC
+        if ft_static and ft_dynamic:
+            print("[WARNING] Both static and dynamic only flags detected. Defaulting to BOTH.")
+            ft_static, ft_dynamic = False, False
+
+        print("\n" + "="*70)
+        if is_full:
             print("[FULL FINETUNE MODE] All parameters are set to TRAINABLE.")
-            for param in model_without_ddp.parameters():
-                param.requires_grad = True
-            print("="*70 + "\n")
         else:
-            print("\n" + "="*70)
-            print("[PARAM FREEZING] Freezing base JiT backbone, keeping mHC trainable...")
-            frozen_params = 0
-            trainable_params = 0
-            trained_param_names = []
-            
-            for name, param in model_without_ddp.named_parameters():
-                # 【精确的过滤逻辑】
-                # mHC 模块在 JiTBlock 中被命名为 mhc_attn 和 mhc_mlp
+            # 描述当前的训练子集
+            subset_str = "STATIC ONLY" if ft_static else ("DYNAMIC ONLY" if ft_dynamic else "ALL mHC")
+            print(f"[PARAM FREEZING] Finetuning Mode: {subset_str}")
+
+        frozen_params = 0
+        trainable_params = 0
+        trained_param_names = []
+        
+        for name, param in model_without_ddp.named_parameters():
+            if is_full:
+                # 全参数模式：通通放开
+                param.requires_grad = True
+            else:
+                # 判断是否属于 mHC 模块
                 if '.mhc_attn.' in name or '.mhc_mlp.' in name:
-                    param.requires_grad = True
-                    trainable_params += param.numel()
-                    trained_param_names.append(name)
+                    # 定义静态与动态的参数特征名
+                    is_static_name = ('static_alpha' in name or 'static_beta' in name or 'norm.weight' in name)
+                    is_dynamic_name = ('dynamic_alpha_fn' in name or 'dynamic_beta_fn' in name or '_scale' in name)
+                    
+                    if ft_static:
+                        param.requires_grad = is_static_name
+                    elif ft_dynamic:
+                        param.requires_grad = is_dynamic_name
+                    else:
+                        # 默认模式：只要是 mHC 的就都训练
+                        param.requires_grad = True
                 else:
+                    # 骨干网络参数
                     param.requires_grad = False
-                    frozen_params += param.numel()
-            
-            print(f"✓ Frozen backbone parameters:    {frozen_params / 1e6:.2f} M")
-            print(f"✓ Trainable mHC parameters:      {trainable_params / 1e6:.2f} M")
-            print("="*70 + "\n")
+
+            # 统计数据
+            if param.requires_grad:
+                trainable_params += param.numel()
+                trained_param_names.append(name)
+            else:
+                frozen_params += param.numel()
+        
+        print(f"✓ Frozen backbone parameters:    {frozen_params / 1e6:.2f} M")
+        print(f"✓ Trainable parameters ({subset_str if not is_full else 'Full'}): {trainable_params / 1e6:.2f} M")
+        print("="*70 + "\n")
+
+    # --- 以下是你原本的 Architecture Check 逻辑，保持不变 ---
+    if global_rank == 0:
+        try:
+            sample_mhc_param = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
+            num_streams_in_model = sample_mhc_param.shape[0]
+            print("\n" + "★"*50)
+            print("[mHC ARCHITECTURE CHECK]")
+            print(f"-> Target Number of Streams (n) = {num_streams_in_model}")
+            print(f"-> Static Alpha Shape: {list(sample_mhc_param.shape)}")
+        except Exception as e:
+            print(f"\n[WARNING] Could not extract mHC streams info: {e}\n")
+
+    # 最后再打印总的可训练参数（这部分也会正确显示你刚才修改后的结果）
+    print("Model =", model)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Number of trainable parameters: {n_params/1e6:.6f}M (freeze enabled: {finetune_freeze})")
     if global_rank == 0:
         try:
             # 获取第 0 个 block 的 mHC_attn 中的 static_alpha 参数
@@ -423,16 +471,12 @@ def main(args):
         except Exception as e:
             print(f"\n[WARNING] Could not extract mHC streams info: {e}\n")
 
-    # 最后再打印总的可训练参数
-    print("Model =", model)
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Number of trainable parameters: {n_params/1e6:.6f}M (freeze enabled: {finetune_freeze})")
 
     # Log model info to wandb
     if wandb.run is not None:
         wandb.config.update({"n_params_millions": n_params / 1e6, "finetune_mode": finetune_freeze}, allow_val_change=True)
 
-    # Step 3: 创建优化器（必须在冻结参数之后）
+    # Step 3: 创建优化器
     if args.use_muon:
         try:
             from muon import Muon
@@ -442,19 +486,42 @@ def main(args):
         if Muon is not None:
             print("Using Muon + AdamW mixed optimizer")
             muon_params = []
-            adamw_params = []
+            adamw_decay_params = []
+            adamw_no_decay_params = []
+            
             for name, param in model_without_ddp.named_parameters():
-                if param.requires_grad:  # 只添加requires_grad=True的参数
-                    if param.ndim >= 2:  # matrix params -> Muon
-                        muon_params.append(param)
+                if not param.requires_grad:
+                    continue
+                
+                # --- [核心修正：精准的优化器分流逻辑] ---
+                # 只有真正的空间映射矩阵（比如 Attention/MLP 里的权重，或者 mHC 的动态投影 fn）
+                # 且维度 >= 2 时，才交给 Muon。
+                # 'static_alpha' 和 'static_beta' 虽然是 2D/3D，但它们是 Logits 控制器，必须归 AdamW。
+                
+                is_muon_target = param.ndim >= 2 and ('static_alpha' not in name) and ('static_beta' not in name)
+                
+                if is_muon_target:
+                    muon_params.append(param)
+                else:
+                    # 归属 AdamW 的参数，进一步判断是否需要 Weight Decay
+                    # 不衰减的对象：所有 Norm 层，所有的 Scale，Bias，以及这几个特定的 mHC 静态 Logits
+                    if any(k in name for k in ['norm', '_scale', 'bias', 'static_alpha', 'static_beta']):
+                        adamw_no_decay_params.append(param)
                     else:
-                        adamw_params.append(param)
+                        adamw_decay_params.append(param)
 
-            print(f"Muon: {len(muon_params)} matrix params, AdamW: {len(adamw_params)} vector params")
+            print(f"优化器参数精确分配结果:")
+            print(f" > Muon 矩阵组 (动态投影/主干权重): {len(muon_params)} 个参数束")
+            print(f" > AdamW 衰减组 (低维权重): {len(adamw_decay_params)} 个参数束")
+            print(f" > AdamW 非衰减组 (静态Logits/Norm/Scale): {len(adamw_no_decay_params)} 个参数束")
+
+            adamw_groups = [
+                {'params': adamw_decay_params, 'weight_decay': args.weight_decay},
+                {'params': adamw_no_decay_params, 'weight_decay': 0.0}
+            ]
 
             muon_optimizer = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum)
-            adamw_optimizer = torch.optim.AdamW(adamw_params, lr=args.lr, betas=(0.9, 0.95),
-                                                weight_decay=args.weight_decay)
+            adamw_optimizer = torch.optim.AdamW(adamw_groups, lr=args.lr, betas=(0.9, 0.95))
 
             optimizer = [muon_optimizer, adamw_optimizer]
         else:
@@ -464,8 +531,6 @@ def main(args):
     else:
         param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
         optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
-
-    print(optimizer)
     
     # ===============================================
     # Step 4: 加载优化器状态（仅在断点续训时）
@@ -516,10 +581,6 @@ def main(args):
             data_loader_train.sampler.set_epoch(epoch)
 
         train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args)
-        if global_rank == 0 and args.use_wandb and wandb.run is not None:
-            # 你需要在文件顶部：from engine_jit_muonv2 import log_mhc_matrices_to_wandb
-            from engine_jit_finetune import log_mhc_matrices_to_wandb
-            log_mhc_matrices_to_wandb(model, epoch)
         # Save checkpoint periodically
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
             misc.save_model(
