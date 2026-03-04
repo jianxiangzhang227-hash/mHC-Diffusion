@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 from model_jit_finetune import JiT_models
-
+import copy
 
 class Denoiser(nn.Module):
     def __init__(
@@ -80,14 +80,25 @@ class Denoiser(nn.Module):
             stepper = self._heun_step
         else:
             raise NotImplementedError
-
+        # ---- 新增：初始化快照存储 ----
+        self.mhc_snapshot_first = None
+        self.mhc_snapshot_middle = None
+        self.mhc_snapshot_last = None
+        mid_step = (self.steps - 1) // 2  # 中间步索引
         # ode
         for i in range(self.steps - 1):
             t = timesteps[i]
             t_next = timesteps[i + 1]
             z = stepper(z, t, t_next, labels)
+            # ---- 新增：在第1步、中间步后保存快照 ----
+            if i == 0:
+                self.mhc_snapshot_first = self._snapshot_mhc_matrices()
+            if i == mid_step:
+                self.mhc_snapshot_middle = self._snapshot_mhc_matrices()
         # last step euler
         z = self._euler_step(z, timesteps[-2], timesteps[-1], labels)
+        # ---- 新增：最后一步后保存快照 ----
+        self.mhc_snapshot_last = self._snapshot_mhc_matrices()
         return z
 
     @torch.no_grad()
@@ -137,3 +148,25 @@ class Denoiser(nn.Module):
         for targ, src in zip(self.ema_params2, source_params):
             if src.requires_grad:
                 targ.detach().mul_(self.ema_decay2).add_(src, alpha=1 - self.ema_decay2)
+
+    def _snapshot_mhc_matrices(self):
+        """深拷贝当前所有 block 的 mHC last_* 矩阵，返回快照 dict"""
+        snapshot = {}
+        for i, block in enumerate(self.net.blocks):
+            for name, mhc in [("mhc_attn", block.mhc_attn), ("mhc_mlp", block.mhc_mlp)]:
+                for attr in [
+                    "last_alpha_pre_static", "last_dynamic_alpha_adj",
+                    "last_alpha_pre", "last_alpha_residual_static",
+                    "last_alpha_residual", "last_beta_post_static",
+                    "last_dynamic_beta_adj", "last_beta_post"
+                ]:
+                    val = getattr(mhc, attr, None)
+                    if val is not None:
+                        snapshot[(i, name, attr)] = val.detach().clone()
+        return snapshot
+
+    def _restore_mhc_matrices(self, snapshot):
+        """把快照写回 mHC 的 last_* 属性，供 log 函数读取"""
+        for (i, mhc_name, attr), val in snapshot.items():
+            mhc = getattr(self.net.blocks[i], mhc_name)
+            setattr(mhc, attr, val)

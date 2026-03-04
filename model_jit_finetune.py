@@ -404,6 +404,12 @@ class ManifoldConstrainedHyperConnections(Module):
         self,
         residuals
     ):
+        # === [新增代码：截获最原始的输入残差流] ===
+        # 仅在评测时保存，防止卡死训练编译
+        if not self.training:
+            with torch.no_grad():
+                self.last_input_residuals = residuals.detach().clone()
+        # ========================================
         streams, fracs = self.num_residual_streams, self.num_fracs
         num_input_views_fracs = self.num_input_views_fracs
         num_residual_streams_fracs = self.num_residual_streams_fracs

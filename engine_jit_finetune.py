@@ -22,7 +22,78 @@ import torch
 import numpy as np
 import io
 from PIL import Image, ImageDraw
-def log_mhc_matrices_to_wandb(model, epoch, is_eval=False):
+import numpy as np
+import matplotlib
+matplotlib.use('Agg') # 关键：在服务器上 без-GUI 环境下运行
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+def log_stream_features_to_wandb(model, epoch, layer_idx=10):
+    if wandb.run is None: return
+    print(f">>> [WANDB] Extracting full stream features from Layer {layer_idx}...")
+    
+    try:
+        # 1. 抓取数据并精确重塑
+        m = model.module if hasattr(model, 'module') else model
+        target_mhc = m.net.blocks[layer_idx].mhc_attn
+        if not hasattr(target_mhc, 'last_input_residuals'): return
+        
+        raw_res = target_mhc.last_input_residuals.detach().cpu().float()
+        res_permuted = raw_res.permute(0, 2, 1, 3)
+        streams_data = res_permuted[0].numpy()
+
+        n_streams, seq_len, hidden_dim = streams_data.shape
+        print(f"    -> Extracted Shape: {streams_data.shape} (S, L, D)")
+
+        # 2. 绘制 SVG 矢量图 (使用 matplotlib)
+        fig, axes = plt.subplots(nrows=n_streams, ncols=1, figsize=(20, 4 * n_streams), 
+                                 gridspec_kw={'hspace': 0.4})
+        fig.suptitle(f"Layer {layer_idx} Input Streams (Epoch {epoch})", fontsize=24)
+        
+        global_vmax = np.percentile(np.abs(streams_data), 99.5)
+        if global_vmax < 1e-6: global_vmax = 1e-6
+
+        for s in range(n_streams):
+            ax = axes[s] if n_streams > 1 else axes
+            mat = streams_data[s]
+            
+            sns.heatmap(mat, cmap="coolwarm", center=0, vmin=-global_vmax, vmax=global_vmax, 
+                        ax=ax, cbar=True, xticklabels=100, yticklabels=50)
+            ax.set_title(f"Stream {s} (Mean={mat.mean():.4f}, Std={mat.std():.4f})", fontsize=16)
+            ax.set_ylabel("Sequence (Patches)")
+        
+        ax.set_xlabel("Feature Dimension")
+        
+        # 3. 将图像渲染为 PNG 格式并存入内存
+        png_buf = io.BytesIO()
+        plt.savefig(png_buf, format='png', dpi=100, bbox_inches='tight') # 高 DPI 保证清晰度
+        fig.savefig(f"layer_{layer_idx}_features.svg")
+        png_buf.seek(0)
+        plt.close(fig)
+        
+        # 将原始数据保存为 .npy 文件
+        npy_path = f"layer_{layer_idx}_features_raw.npy"
+        np.save(npy_path, streams_data)
+        
+        # 4. 上传到 WandB
+        # 直接上传 PNG 内存对象
+        wandb.log({
+            f"layer_input_Features/Layer_{layer_idx}": wandb.Image(Image.open(png_buf), caption=f"Epoch {epoch}"),
+            "epoch": epoch
+        })
+        
+        # 上传原始数据文件
+        wandb.save(npy_path, policy="now")
+        
+        print(">>> [WANDB] Feature PNG and Raw .npy uploaded.")
+        
+    except Exception as e:
+        print(f"[WANDB ERROR] Feature log failed: {e}")
+    finally:
+        # 清理本地临时文件
+        if 'npy_path' in locals() and os.path.exists(npy_path): os.remove(npy_path)
+
+def log_mhc_matrices_to_wandb(model, epoch, is_eval=False, step_tag="last"):
     if wandb.run is None: return
     try:
         from PIL import ImageFont
@@ -93,8 +164,10 @@ def log_mhc_matrices_to_wandb(model, epoch, is_eval=False):
         canvas.save(buf, format='PNG')
         buf.seek(0)
         prefix = "Evaluation" if is_eval else "Evolution"
-        wandb.log({f"mHC_{prefix}/Full_Attn_MLP_3x3": wandb.Image(Image.open(buf), caption=f"Epoch {epoch} Full Snapshot")})
-        print(f">>> [WANDB] Full Layer Attn+MLP matrices uploaded.")
+        # step_tag 决定子文件夹：first_step / middle_step / last_step
+        wandb.log({f"mHC_{prefix}/{step_tag}_step/Full_Attn_MLP_3x3": wandb.Image(
+            Image.open(buf), caption=f"Epoch {epoch} [{step_tag}]"
+        )})
 
     except Exception as e:
         print(f"Plot Error: {e}")
@@ -261,11 +334,27 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
         # ==============================================================
         # [关键新增]：在评测的第一个 Batch 结束后，保存 3x3 矩阵全景图
         # ==============================================================
-        # 仅在生成第一个 Batch 结束后上传 3x3 矩阵
         if i == 0 and misc.get_rank() == 0:
-            print(">>> [EVAL] Capturing mHC 3x3 Matrix Panorama...")
-            # 这里的 model_without_ddp 已经包含了 evaluate 过程中产生的所有 mHC 属性
-            log_mhc_matrices_to_wandb(model_without_ddp, epoch, is_eval=True)
+            print(">>> [EVAL] Capturing mHC matrices: first / middle / last step snapshots...")
+            m = model_without_ddp
+
+            # --- 依次恢复快照，调用 log，再恢复回 last（不影响后续生成）---
+            for step_tag, snapshot_attr in [
+                ("first",  "mhc_snapshot_first"),
+                ("middle", "mhc_snapshot_middle"),
+                ("last",   "mhc_snapshot_last"),
+            ]:
+                snapshot = getattr(m, snapshot_attr, None)
+                if snapshot is not None:
+                    m._restore_mhc_matrices(snapshot)
+                    log_mhc_matrices_to_wandb(m, epoch, is_eval=True, step_tag=step_tag)
+
+            # 恢复成 last_step 状态（保持一致性）
+            if hasattr(m, "mhc_snapshot_last") and m.mhc_snapshot_last is not None:
+                m._restore_mhc_matrices(m.mhc_snapshot_last)
+
+            print(f">>> [EVAL] Extracting Deep Stream Features (Layer 10)...")
+            log_stream_features_to_wandb(m, epoch, layer_idx=10)
         # ==============================================================
         torch.distributed.barrier()
 
