@@ -256,9 +256,21 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             }
             
             # Log separate learning rates for Muon + AdamW
+            # --- [核心修复：鲁棒的 LR 记录逻辑] ---
             if isinstance(optimizer, list):
-                wandb_log_dict['train_muon_lr'] = optimizer[0].param_groups[0]["lr"]
-                wandb_log_dict['train_adamw_lr'] = optimizer[1].param_groups[0]["lr"]
+                if len(optimizer) >= 2:
+                    # 模式：Muon + AdamW
+                    # 我们之前约定 Muon 永远在 index 0，AdamW 永远在末尾
+                    wandb_log_dict['train_muon_lr'] = optimizer[0].param_groups[0]["lr"]
+                    wandb_log_dict['train_adamw_lr'] = optimizer[-1].param_groups[0]["lr"]
+                else:
+                    # 模式：只有 1 个优化器（通常是 AdamW）
+                    # 此时它既是列表的第一个也是最后一个
+                    wandb_log_dict['train_adamw_lr'] = optimizer[0].param_groups[0]["lr"]
+            else:
+                # 兼容模式：非列表情况
+                wandb_log_dict['lr'] = optimizer.param_groups[0]["lr"]
+            # -------------------------------------
             
             # === Add mHC rank monitoring ===
             if misc.get_rank() == 0:

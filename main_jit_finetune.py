@@ -476,7 +476,7 @@ def main(args):
     if wandb.run is not None:
         wandb.config.update({"n_params_millions": n_params / 1e6, "finetune_mode": finetune_freeze}, allow_val_change=True)
 
-    # Step 3: 创建优化器
+    # Step 3: 创建优化器 (根据截图建议优化的“极致精确版”)
     if args.use_muon:
         try:
             from muon import Muon
@@ -484,7 +484,6 @@ def main(args):
             Muon = None
 
         if Muon is not None:
-            print("Using Muon + AdamW mixed optimizer")
             muon_params = []
             adamw_decay_params = []
             adamw_no_decay_params = []
@@ -493,42 +492,75 @@ def main(args):
                 if not param.requires_grad:
                     continue
                 
-                # --- [核心修正：精准的优化器分流逻辑] ---
-                # 只有真正的空间映射矩阵（比如 Attention/MLP 里的权重，或者 mHC 的动态投影 fn）
-                # 且维度 >= 2 时，才交给 Muon。
-                # 'static_alpha' 和 'static_beta' 虽然是 2D/3D，但它们是 Logits 控制器，必须归 AdamW。
+                # --- [全新判定逻辑：以数学维度为准，仅排除已知例外] ---
                 
-                is_muon_target = param.ndim >= 2 and ('static_alpha' not in name) and ('static_beta' not in name)
+                # 1. 判定是否为“数学意义上的矩阵”
+                is_matrix = param.ndim >= 2
                 
-                if is_muon_target:
+                # 2. 判定是否为“虽然是矩阵，但本质是控制 Logits 的参数”
+                # 截图建议：明确排除 static_alpha 和 static_beta，因为它们进 Sigmoid/Sinkhorn，不适合正交化
+                is_mhc_logit_gate = ('static_alpha' in name or 'static_beta' in name)
+                
+                # 3. 判定是否为 Norm 层 (Norm 的 weight 即使 ndim=1 也不该衰减，如果是 2D 也不该进 Muon)
+                is_norm = 'norm' in name
+                
+                # --- 最终分流 ---
+                if is_matrix and not is_mhc_logit_gate and not is_norm:
+                    # 真正需要 Muon 正交化优化的对象：
+                    # - mHC 的动态投影矩阵 (dynamic_alpha_fn, dynamic_beta_fn)
+                    # - 全参数模式下的所有 Linear/Conv 权重 (proj, qkv, w12, w3)
                     muon_params.append(param)
                 else:
-                    # 归属 AdamW 的参数，进一步判断是否需要 Weight Decay
-                    # 不衰减的对象：所有 Norm 层，所有的 Scale，Bias，以及这几个特定的 mHC 静态 Logits
-                    if any(k in name for k in ['norm', '_scale', 'bias', 'static_alpha', 'static_beta']):
+                    # 其余参数归属 AdamW。进一步判断是否需要权重衰减 (Weight Decay)
+                    # 不衰减：Bias, Norm权重, Scale缩放, 以及静态路由 Logits
+                    is_no_decay = any(k in name for k in ['bias', 'norm', '_scale', 'static_alpha', 'static_beta'])
+                    
+                    if is_no_decay:
                         adamw_no_decay_params.append(param)
                     else:
                         adamw_decay_params.append(param)
 
-            print(f"优化器参数精确分配结果:")
-            print(f" > Muon 矩阵组 (动态投影/主干权重): {len(muon_params)} 个参数束")
-            print(f" > AdamW 衰减组 (低维权重): {len(adamw_decay_params)} 个参数束")
-            print(f" > AdamW 非衰减组 (静态Logits/Norm/Scale): {len(adamw_no_decay_params)} 个参数束")
-
+            # 打印与确认
+            if global_rank == 0:
+                print("\n" + "💎"*30)
+                print(f"[ULTIMATE OPT CONFIG] Parameters successfully partitioned:")
+                print(f" > Muon (Orthogonal Matrices): {len(muon_params)} params")
+                print(f" > AdamW (Standard Decay):     {len(adamw_decay_params)} params")
+                print(f" > AdamW (No Decay / Logits):  {len(adamw_no_decay_params)} params")
+                print("💎"*30 + "\n")
+            
+            # 构造优化器列表
+            optimizers = []
+            
+            # 1. 创建 AdamW (处理低维及静态控制)
             adamw_groups = [
                 {'params': adamw_decay_params, 'weight_decay': args.weight_decay},
                 {'params': adamw_no_decay_params, 'weight_decay': 0.0}
             ]
-
-            muon_optimizer = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum)
             adamw_optimizer = torch.optim.AdamW(adamw_groups, lr=args.lr, betas=(0.9, 0.95))
+            optimizers.append(adamw_optimizer)
+            
+            # 2. 创建 Muon (处理真正的投影矩阵)
+            # 安全检查：如果只练静态参数，muon_params 为空，此时不创建 Muon 以防报错
+            if len(muon_params) > 0:
+                muon_optimizer = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum)
+                optimizers.insert(0, muon_optimizer) # 保持 Muon 在前，方便 lr_scheduler 访问
+                print(f"✓ Muon Optimizer initialized with {len(muon_params)} parameters.")
+            else:
+                print("! [NOTICE] No parameters for Muon. Training will proceed with AdamW only.")
 
-            optimizer = [muon_optimizer, adamw_optimizer]
+            optimizer = optimizers 
+            
+            if global_rank == 0:
+                print(f"✓ Optimizer interface unified as LIST. Count: {len(optimizer)}")
+            print("="*70 + "\n")
         else:
+            # Fallback 逻辑
             print("Muon not available, falling back to AdamW")
             param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
             optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
     else:
+        # 纯 AdamW 模式
         param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
         optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
     
