@@ -28,8 +28,198 @@ matplotlib.use('Agg') # 关键：在服务器上 без-GUI 环境下运行
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-def log_stream_features_to_wandb(model, epoch, layer_idx=10):
+def hsic_linear_gpu(x, y):
+    """在当前设备(GPU)计算线性 HSIC"""
+    # 1. 样本中心化
+    x = x - x.mean(dim=0, keepdim=True)
+    y = y - y.mean(dim=0, keepdim=True)
+    # 2. 计算 ||X^T * Y||_F^2
+    # 这是一个 D x D 的小矩阵计算 (e.g., 1280x1280), 非常快
+    return torch.linalg.norm(x.t() @ y, ord='fro').pow(2)
+
+def cka_linear_gpu(x, y):
+    """全 GPU 逻辑的 CKA 计算"""
+    # 确保是 float32 保证精度
+    x, y = x.to(torch.float32), y.to(torch.float32)
+    h_xy = hsic_linear_gpu(x, y)
+    h_xx = hsic_linear_gpu(x, x)
+    h_yy = hsic_linear_gpu(y, y)
+    return h_xy / (torch.sqrt(h_xx) * torch.sqrt(h_yy) + 1e-8)
+
+def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
     if wandb.run is None: return
+    # =====================================================================
+    # [核心修改]：根据训练模式自动生成文件夹前缀
+    # =====================================================================
+    mode_suffix = ""
+    if getattr(args, 'train_static_only', False):
+        mode_suffix = "_static"
+    elif getattr(args, 'train_dynamic_only', False):
+        mode_suffix = "_dynamic"
+    
+    # 最终文件夹名称：例如 CKA_Analysis_static 或 CKA_Analysis
+    folder_prefix = f"CKA_Analysis{mode_suffix}"
+    # =====================================================================
+    print(f">>> [WANDB] Starting GPU-Accelerated CKA Analysis for {step_tag} step...")
+    
+    try:
+        # 1. 获取基础配置
+        m = model.module if hasattr(model, 'module') else model
+        blocks = m.net.blocks
+        num_layers = len(blocks)
+        base_seq_len = (m.net.input_size // m.net.patch_size) ** 2
+        
+        # 2. 数据收集 (严格保持在 GPU 上)
+        layer_features = [] 
+        for b_idx in range(num_layers):
+            # 获取 [B, L, S, D]
+            f = blocks[b_idx].mhc_attn.last_full_residuals
+            # 维度对齐：剥离 In-context 保持 256
+            if f.shape[1] > base_seq_len:
+                f = f[:, -base_seq_len:, :, :]
+            # 转换形状为 [S, (B*L), D]
+            s, d = f.shape[2], f.shape[3]
+            f_ready = f.permute(2, 0, 1, 3).reshape(s, -1, d)
+            layer_features.append(f_ready)
+
+        n_streams = layer_features[0].shape[0]
+        device = layer_features[0].device
+
+        # =====================================================================
+        # 3. 核心计算逻辑 (GPU 密集阵列运算)
+        # =====================================================================
+        # 初始化结果矩阵
+        cka_merged_gpu = torch.zeros((num_layers, num_layers), device=device)
+        cka_concat_gpu = torch.zeros((num_layers, num_layers), device=device)
+
+        with torch.no_grad():
+            for i in range(num_layers):
+                for j in range(i, num_layers):
+                    # --- 视角 A: 融合视角 (Mean over streams) ---
+                    fi_m, fj_m = layer_features[i].mean(dim=0), layer_features[j].mean(dim=0)
+                    sim_m = cka_linear_gpu(fi_m, fj_m)
+                    cka_merged_gpu[i, j] = cka_merged_gpu[j, i] = sim_m
+
+                    # --- 视角 B: 特征拓宽视角 (Concat streams) ---
+                    # [S, N, D] -> [N, S*D]
+                    fi_c = layer_features[i].permute(1, 0, 2).reshape(layer_features[i].shape[1], -1)
+                    fj_c = layer_features[j].permute(1, 0, 2).reshape(layer_features[j].shape[1], -1)
+                    sim_c = cka_linear_gpu(fi_c, fj_c)
+                    cka_concat_gpu[i, j] = cka_concat_gpu[j, i] = sim_c
+
+        # =====================================================================
+        # 4. 流间解耦计算 (Intra-layer Stream CKA)
+        # =====================================================================
+        intra_mats = []
+        if n_streams > 1:
+            for i in range(num_layers):
+                s_sim_gpu = torch.zeros((n_streams, n_streams), device=device)
+                for s1 in range(n_streams):
+                    for s2 in range(s1, n_streams):
+                        sim_s = cka_linear_gpu(layer_features[i][s1], layer_features[i][s2])
+                        s_sim_gpu[s1, s2] = s_sim_gpu[s2, s1] = sim_s
+                intra_mats.append(s_sim_gpu.cpu().numpy())
+
+        # 将层间计算结果挪回 CPU 进行绘图 
+        cka_merged_np = cka_merged_gpu.cpu().numpy()
+        cka_concat_np = cka_concat_gpu.cpu().numpy()
+
+        # =====================================================================
+        # 5. 绘图与上传 (高分辨率、4位小数、自适应大方格版)
+        # =====================================================================
+        # 增加绘图配置，确保 4 位小数有足够的横向空间
+        # 对于 12x12 的矩阵，将 figsize 宽度拉开，设置 square=True 保持方格
+        fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(24, 11)) 
+        
+        # 视角 A: 融合视角
+        sns.heatmap(cka_merged_np, 
+                    cmap="magma", 
+                    ax=ax1, 
+                    vmin=0, 
+                    vmax=1, 
+                    annot=True, 
+                    fmt=".4f", 
+                    annot_kws={"size": 9}, # 缩小字体以适应 4 位小数
+                    linewidths=0.5,        # 增加格子边框线
+                    square=True,           # 强制方格
+                    cbar_kws={"shrink": 0.8})
+        ax1.set_title("Inter-layer Similarity: Merged Streams", fontsize=14, pad=20)
+
+        # 视角 B: 拓宽视角
+        sns.heatmap(cka_concat_np, 
+                    cmap="viridis", 
+                    ax=ax2, 
+                    vmin=0, 
+                    vmax=1, 
+                    annot=True, 
+                    fmt=".4f", 
+                    annot_kws={"size": 9}, 
+                    linewidths=0.5, 
+                    square=True,
+                    cbar_kws={"shrink": 0.8})
+        ax2.set_title("Inter-layer Similarity: Concatenated Streams", fontsize=14, pad=20)
+        
+        fig_inter.suptitle(f"CKA Full Feature Analysis - {step_tag} Step - Epoch {epoch}", fontsize=22, y=0.98)
+        
+        log_dict = {}
+        # 高 DPI 保存，防止 WandB 端图片模糊
+        buf_inter = io.BytesIO()
+        fig_inter.savefig(buf_inter, format='png', bbox_inches='tight', dpi=150)
+        buf_inter.seek(0)
+        log_dict[f"{folder_prefix}/{step_tag}_step/Inter_Layer_Comparison"] = wandb.Image(Image.open(buf_inter))
+
+        # 绘制流间解耦图 (如果有)
+        if intra_mats:
+            cols = 4
+            rows = (num_layers + cols - 1) // cols
+            # 同样增加 Intra-layer 的 figsize，每张子图的尺寸放大
+            fig_intra, axes = plt.subplots(rows, cols, figsize=(7*cols, 6*rows))
+            axes = axes.flatten()
+            for k in range(num_layers):
+                sns.heatmap(intra_mats[k], 
+                            annot=True, 
+                            fmt=".4f", 
+                            annot_kws={"size": 12}, # 2x2或4x4矩阵，字体可以稍微大点
+                            cmap="coolwarm", 
+                            ax=axes[k], 
+                            cbar=False, 
+                            vmin=0, 
+                            vmax=1, 
+                            square=True,
+                            linewidths=1.0)
+                axes[k].set_title(f"Layer {k} Stream Similarity", fontsize=13)
+            
+            # 清理多余的空白子图
+            for k in range(num_layers, len(axes)): 
+                axes[k].axis('off')
+            
+            fig_intra.suptitle(f"Intra-layer Stream Decoupling Analysis - {step_tag}", fontsize=24, y=0.98)
+            plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+            
+            buf_intra = io.BytesIO()
+            fig_intra.savefig(buf_intra, format='png', bbox_inches='tight', dpi=120)
+            buf_intra.seek(0)
+            log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_Decoupling"] = wandb.Image(Image.open(buf_intra))
+
+        # 统一上传
+        wandb.log(log_dict)
+        plt.close('all') # 必须彻底关闭所有画布，防止大规模训练时内存泄漏
+        print(f">>> [WANDB] CKA High-Res Deep Analysis for {step_tag} step uploaded.")
+
+    except Exception as e:
+        print(f"[WANDB CKA ERROR] Critical failure: {e}")
+
+def log_stream_features_to_wandb(model, epoch, args, layer_idx=10): # 增加 args
+    if wandb.run is None: return
+    # --- [新增：根据模式生成后缀] ---
+    mode_suffix = ""
+    if getattr(args, 'train_static_only', False):
+        mode_suffix = "_static"
+    elif getattr(args, 'train_dynamic_only', False):
+        mode_suffix = "_dynamic"
+    
+    folder_name = f"Layer_Input_Features{mode_suffix}"
+    # ----------------------------
     print(f">>> [WANDB] Extracting full stream features from Layer {layer_idx}...")
     
     try:
@@ -77,8 +267,9 @@ def log_stream_features_to_wandb(model, epoch, layer_idx=10):
         
         # 4. 上传到 WandB
         # 直接上传 PNG 内存对象
+        # 使用动态生成的 folder_name
         wandb.log({
-            f"layer_input_Features/Layer_{layer_idx}": wandb.Image(Image.open(png_buf), caption=f"Epoch {epoch}"),
+            f"{folder_name}/Layer_{layer_idx}": wandb.Image(Image.open(png_buf), caption=f"Epoch {epoch}"),
             "epoch": epoch
         })
         
@@ -93,8 +284,15 @@ def log_stream_features_to_wandb(model, epoch, layer_idx=10):
         # 清理本地临时文件
         if 'npy_path' in locals() and os.path.exists(npy_path): os.remove(npy_path)
 
-def log_mhc_matrices_to_wandb(model, epoch, is_eval=False, step_tag="last"):
+def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"): # 增加 args
     if wandb.run is None: return
+    # --- [新增：根据模式生成后缀] ---
+    mode_suffix = ""
+    if getattr(args, 'train_static_only', False):
+        mode_suffix = "_static"
+    elif getattr(args, 'train_dynamic_only', False):
+        mode_suffix = "_dynamic"
+    # ----------------------------
     try:
         from PIL import ImageFont
         m = model.module if hasattr(model, 'module') else model
@@ -163,9 +361,11 @@ def log_mhc_matrices_to_wandb(model, epoch, is_eval=False, step_tag="last"):
         buf = io.BytesIO()
         canvas.save(buf, format='PNG')
         buf.seek(0)
-        prefix = "Evaluation" if is_eval else "Evolution"
-        # step_tag 决定子文件夹：first_step / middle_step / last_step
-        wandb.log({f"mHC_{prefix}/{step_tag}_step/Full_Attn_MLP_3x3": wandb.Image(
+        # 动态构造前缀，例如 mHC_Evaluation_static 或 mHC_Evolution
+        prefix_base = "Evaluation" if is_eval else "Evolution"
+        folder_prefix = f"mHC_{prefix_base}{mode_suffix}"
+        
+        wandb.log({f"{folder_prefix}/{step_tag}_step/Full_Attn_MLP_3x3": wandb.Image(
             Image.open(buf), caption=f"Epoch {epoch} [{step_tag}]"
         )})
 
@@ -294,7 +494,12 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
 
 
 def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
-
+    # ==============================================================
+    # [核心修复]：在函数开头初始化 fid。
+    # 这样即使 Rank 1, 2, 3 跳过了计算逻辑，也能正常 return，不会报错。
+    # ==============================================================
+    fid = float('inf') 
+    # ==============================================================
     model_without_ddp.eval()
     world_size = misc.get_world_size()
     local_rank = misc.get_rank()
@@ -359,14 +564,17 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
                 snapshot = getattr(m, snapshot_attr, None)
                 if snapshot is not None:
                     m._restore_mhc_matrices(snapshot)
-                    log_mhc_matrices_to_wandb(m, epoch, is_eval=True, step_tag=step_tag)
+                    log_mhc_matrices_to_wandb(m, epoch, args, is_eval=True, step_tag=step_tag)
+                    # 3. [新增]：绘制完整版 CKA 分析图
+                    # 包含：层间融合视角、层间拓宽视角、流间解耦视角
+                    log_cka_deep_analysis(m, epoch, args, step_tag=step_tag)
 
             # 恢复成 last_step 状态（保持一致性）
             if hasattr(m, "mhc_snapshot_last") and m.mhc_snapshot_last is not None:
                 m._restore_mhc_matrices(m.mhc_snapshot_last)
 
             print(f">>> [EVAL] Extracting Deep Stream Features (Layer 10)...")
-            log_stream_features_to_wandb(m, epoch, layer_idx=10)
+            log_stream_features_to_wandb(m, epoch, args, layer_idx=10)
         # ==============================================================
         torch.distributed.barrier()
 
@@ -439,3 +647,23 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
             shutil.rmtree(save_folder)
 
     torch.distributed.barrier()
+    # 2. 将 Rank 0 的 fid 广播给所有卡
+    # 2. 【核心修复】：获取当前进程的设备并同步 FID 数值
+    if torch.distributed.is_initialized():
+        # 从模型参数中获取设备 (可能是 cuda:0, cuda:1 等)
+        curr_device = next(model_without_ddp.parameters()).device
+        
+        # 将 fid 转为张量进行广播
+        # 注意：Rank 0 手里是真实的数字，Rank 1-3 手里是初始化的 inf
+        fid_tensor = torch.tensor([fid], dtype=torch.float32, device=curr_device)
+        
+        # 将 Rank 0 的数据广播给所有人
+        torch.distributed.broadcast(fid_tensor, src=0)
+        
+        # 更新本地变量
+        fid = fid_tensor.item()
+
+    # 3. 打印最终同步后的结果（仅 Rank 0 打印即可）
+    if misc.get_rank() == 0:
+        print(f">>> [FINAL] Synchronized FID: {fid:.4f}")
+    return fid

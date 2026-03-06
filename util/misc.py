@@ -252,7 +252,7 @@ def add_weight_decay(model, weight_decay=0, skip_list=()):
         {'params': decay, 'weight_decay': weight_decay}]
 
 
-def save_model(args, model_without_ddp, optimizer, epoch, epoch_name=None):
+def save_model(args, model_without_ddp, optimizer, epoch, epoch_name="last", best_fid=None):
     if epoch_name is None:
         epoch_name = str(epoch)
     output_dir = Path(args.output_dir)
@@ -266,6 +266,7 @@ def save_model(args, model_without_ddp, optimizer, epoch, epoch_name=None):
         'optimizer': optimizer_state,
         'epoch': epoch,
         'args': args,
+        'best_fid': best_fid,
     }
 
     # ema

@@ -565,36 +565,53 @@ def main(args):
         optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
     
     # ===============================================
-    # Step 4: 加载优化器状态（仅在断点续训时）
+    # Step 4: 加载状态 (Epoch 和 优化器) - 智能匹配版
     # ===============================================
-        # --- [DEBUG START] ---
     if global_rank == 0:
         has_checkpoint_obj = 'checkpoint' in locals()
-        print(f"\n[STEP 4 DEBUG] Path exists: {os.path.exists(checkpoint_path) if checkpoint_path else 'N/A'}")
-        print(f"[STEP 4 DEBUG] Checkpoint object in memory: {has_checkpoint_obj}")
-        if has_checkpoint_obj:
-            print(f"[STEP 4 DEBUG] Keys in checkpoint: {checkpoint.keys()}")
-    # --- [DEBUG END] ---
+        print(f"\n[STEP 4 DEBUG] Checking checkpoint compatibility...")
+
     if checkpoint_path and os.path.exists(checkpoint_path) and 'checkpoint' in locals():
-        # 如果进入了这里，说明 Step 1 已经把数据读进内存里的 checkpoint 变量了
-        if 'optimizer' in checkpoint and 'epoch' in checkpoint:
-            if isinstance(optimizer, list):
-                if isinstance(checkpoint.get('optimizer'), list):
-                    for i, opt in enumerate(optimizer):
-                        if i < len(checkpoint['optimizer']):
-                            opt.load_state_dict(checkpoint['optimizer'][i])
-                            print(f"✓ Loaded optimizer {i} state")
-            else:
-                optimizer.load_state_dict(checkpoint['optimizer'])
-                print(f"✓ Loaded optimizer state")
-            
-            # 恢复 Epoch 计数
+        # 1. 恢复 Epoch 计数 (任何模式都需要)
+        if 'epoch' in checkpoint:
             args.start_epoch = checkpoint.get('epoch', 0) + 1
             print(f"✓ Resuming from epoch {args.start_epoch}")
+            
+        # 2. 核心逻辑：智能恢复优化器状态
+        if getattr(args, 'evaluate_gen', False):
+            print("! [Evaluation Mode] Skipping optimizer restore to avoid structural conflicts.")
+        elif 'optimizer' in checkpoint:
+            # 统一转为列表处理，方便后续循环
+            local_optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
+            ckpt_optimizer_states = checkpoint['optimizer'] if isinstance(checkpoint['optimizer'], list) else [checkpoint['optimizer']]
+            
+            print(f"Attempting to match {len(local_optimizers)} local optimizers with {len(ckpt_optimizer_states)} states from checkpoint...")
+
+            for i, local_opt in enumerate(local_optimizers):
+                # 确定当前优化器的特征：参数组数量
+                # Muon 通常为 1 组；你改过后的 AdamW 包含 (decay, no-decay) 共 2 组
+                local_group_count = len(local_opt.param_groups)
+                matched = False
+                
+                # 在 Checkpoint 的所有优化器状态中寻找“房间数”一致的
+                for state_idx, state_dict in enumerate(ckpt_optimizer_states):
+                    ckpt_group_count = len(state_dict['param_groups'])
+                    
+                    if local_group_count == ckpt_group_count:
+                        try:
+                            local_opt.load_state_dict(state_dict)
+                            print(f"  ✓ Matched & Loaded: Local Opt {i} <-> Ckpt State {state_idx} (Groups: {local_group_count})")
+                            matched = True
+                            break # 匹配成功，跳出内部循环
+                        except Exception as e:
+                            continue # 尝试下一个候选者
+
+                if not matched:
+                    print(f"  ! Warning: Could not find a matching state for Local Opt {i} (Groups: {local_group_count}). Starting fresh.")
         
-        # 【重要】在这里执行最终的内存清理
+        # 【重要】最后清理内存
         del checkpoint
-        print("✓ Checkpoint object cleared from memory.")
+        if global_rank == 0: print("✓ Checkpoint handling complete.\n")
     
     # Evaluate generation
     if args.evaluate_gen:
@@ -606,6 +623,18 @@ def main(args):
         return
 
     # Training loop
+    # --- [新增：初始化最佳 FID 记录] ---
+    best_fid = float('inf')
+    
+    # 这里的 'checkpoint' 变量是你 Step 1 加载断点时生成的
+    # locals() 检查是为了防止在没有加载 checkpoint 的情况下报错
+    if 'checkpoint' in locals() and checkpoint is not None:
+        # 使用 .get() 是兼容性的核心：
+        # 如果是新版本权重，它能读到数值；如果是老版本，它返回 inf 而不会崩溃。
+        best_fid = checkpoint.get('best_fid', float('inf'))
+        if global_rank == 0:
+            print(f"DEBUG: Resumed best_fid: {best_fid}")
+    # ----------------------------------
     print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
@@ -620,7 +649,8 @@ def main(args):
                 model_without_ddp=model_without_ddp,
                 optimizer=optimizer,
                 epoch=epoch,
-                epoch_name="last"
+                epoch_name="last",
+                best_fid=best_fid  # 这里也保存当前的最佳 FID，方便断点续训时恢复
             )
 
             if global_rank == 0 and args.use_wandb and args.wandb_log_model:
@@ -638,14 +668,48 @@ def main(args):
                 args=args,
                 model_without_ddp=model_without_ddp,
                 optimizer=optimizer,
-                epoch=epoch
+                epoch=epoch,
+                best_fid=best_fid
             )
 
         # Perform online evaluation at specified intervals
         if args.online_eval and (epoch % args.eval_freq == 0 or epoch + 1 == args.epochs):
             torch.cuda.empty_cache()
+            
+            # [关键修改]：接收 evaluate 函数返回的 FID
             with torch.no_grad():
-                evaluate(model_without_ddp, args, epoch, batch_size=args.gen_bsz, log_writer=log_writer)
+                current_fid = evaluate(
+                    model_without_ddp, args, epoch, 
+                    batch_size=args.gen_bsz, log_writer=log_writer
+                )
+            
+            # --- [核心逻辑：更新最佳 FID 并保存模型] ---
+            # 必须只在主进程 Rank 0 执行，避免多卡写入同一个文件冲突
+            if global_rank == 0:
+                # 只有当这次跑出来的 FID 真的变好了，才保存
+                if current_fid < best_fid:
+                    best_fid = current_fid
+                    print(f"\n" + "★"*60)
+                    print(f"★ NEW BEST FID REACHED: {best_fid:.4f} at Epoch {epoch}")
+                    print(f"★ Saving best checkpoint...")
+                    print("★"*60 + "\n")
+                    
+                    # 调用你改好的 save_model
+                    # 注意：确保你的 save_model 现在接受 best_fid 作为一个参数，或者它能从上下文读取
+                    misc.save_model(
+                        args=args, 
+                        model_without_ddp=model_without_ddp, 
+                        optimizer=optimizer,
+                        epoch=epoch, 
+                        epoch_name="best", # 强制保存为 checkpoint-best.pth
+                        best_fid=best_fid   # 传入当前的最佳 FID
+                    )
+                    
+                    # 同步到 WandB 的汇总面板，方便直观查看
+                    if wandb.run is not None:
+                        wandb.run.summary["best_fid"] = best_fid
+            # ------------------------------------------
+
             torch.cuda.empty_cache()
 
         if misc.is_main_process() and log_writer is not None:

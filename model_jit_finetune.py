@@ -410,6 +410,11 @@ class ManifoldConstrainedHyperConnections(Module):
             with torch.no_grad():
                 self.last_input_residuals = residuals.detach().clone()
         # ========================================
+        if not self.training:
+            with torch.no_grad():
+                # 记录原始残差流：形状为 [Batch, Seq, Streams, Dim]
+                self.last_full_residuals = residuals.detach().clone()
+        # ========================================
         streams, fracs = self.num_residual_streams, self.num_fracs
         num_input_views_fracs = self.num_input_views_fracs
         num_residual_streams_fracs = self.num_residual_streams_fracs
@@ -424,7 +429,7 @@ class ManifoldConstrainedHyperConnections(Module):
 
         # norm
 
-        normed = self.norm(residuals)
+        normed = self.norm(residuals) 
 
         # alpha for weighted sum of residuals going into branch
 

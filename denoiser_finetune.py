@@ -154,6 +154,7 @@ class Denoiser(nn.Module):
         snapshot = {}
         for i, block in enumerate(self.net.blocks):
             for name, mhc in [("mhc_attn", block.mhc_attn), ("mhc_mlp", block.mhc_mlp)]:
+                mhc = block.mhc_attn
                 for attr in [
                     "last_alpha_pre_static", "last_dynamic_alpha_adj",
                     "last_alpha_pre", "last_alpha_residual_static",
