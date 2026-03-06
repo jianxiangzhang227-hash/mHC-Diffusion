@@ -151,6 +151,9 @@ If you have any questions, feel free to contact me through email (tianhong@mit.e
 
 # pip 
 pip install git+https://github.com/kellerjordan/muon.git
+
 pip install six
+
 pip install wandb
+
 pip install matplotlib==3.6.3 seaborn==0.12.2 pandas==1.5.3 numpy==1.22.3
