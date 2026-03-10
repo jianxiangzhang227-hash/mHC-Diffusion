@@ -325,8 +325,9 @@ class ManifoldConstrainedHyperConnections(Module):
 
             self.h_post_scale = nn.Parameter(torch.ones(()) * 1e-2)
         # =================================================================
-        # === 核心：微调模式下的严格等效初始化 + 噪声破缺 ===
+        # === 核心：微调模式下的严格等效初始化 + 噪声破缺 ,初始化为能退化为单流残差的情况===
         # =================================================================
+        '''
         if self.finetune_mode:
             with torch.no_grad():
                 # 1. H_pre: 。 
@@ -353,6 +354,32 @@ class ManifoldConstrainedHyperConnections(Module):
                 self.static_alpha.data.add_(torch.randn_like(self.static_alpha.data) * 0.02)
                 if add_branch_out_to_residual:
                     self.static_beta.data.add_(torch.randn_like(self.static_beta.data) * 0.02)
+        '''
+        # =================================================================
+        # === 核心：微调模式下的【随机多样化】初始化 (打破对称性) ===
+        # =================================================================
+        if self.finetune_mode:
+            with torch.no_grad():
+                # 1 & 2. 同时初始化 H_pre 和 H_res (它们共用 static_alpha)
+                # 使用均值为 0，标准差为 1.0 的正态分布。
+                # 均值 0 保证了 Sigmoid 后约为 0.5，Sinkhorn 后约为 1/n。
+                # 这样既有随机性，又保证了初始信号不会溢出或消失。
+                nn.init.normal_(self.static_alpha.data, mean=0.0, std=1.0)
+                
+                # 3. 初始化 H_post (static_beta)
+                if add_branch_out_to_residual:
+                    nn.init.normal_(self.static_beta.data, mean=0.0, std=1.0)
+                
+                # 4. 动态分支缩放因子保持较小 (1e-2)
+                # 这样在训练初期，模型会优先集中精力把“乱成一团”的静态路由理顺
+                self.pre_branch_scale.data.fill_(0.01)
+                self.residual_scale.data.fill_(0.01)
+                if add_branch_out_to_residual:
+                    self.h_post_scale.data.fill_(0.01)
+                
+                # 5. 因为上面已经全矩阵随机化了，就不再需要额外的 0.02 小噪声了
+                # 直接删掉原代码末尾那两行 .add_ 逻辑，保持初始化纯净
+        # =================================================================
         # =================================================================
         # =================================================================
         # Hres constraint related
@@ -409,12 +436,7 @@ class ManifoldConstrainedHyperConnections(Module):
         if not self.training:
             with torch.no_grad():
                 self.last_input_residuals = residuals.detach().clone()
-        # ========================================
-        if not self.training:
-            with torch.no_grad():
-                # 记录原始残差流：形状为 [Batch, Seq, Streams, Dim]
-                self.last_full_residuals = residuals.detach().clone()
-        # ========================================
+
         streams, fracs = self.num_residual_streams, self.num_fracs
         num_input_views_fracs = self.num_input_views_fracs
         num_residual_streams_fracs = self.num_residual_streams_fracs
@@ -426,7 +448,12 @@ class ManifoldConstrainedHyperConnections(Module):
         # split out fractions
 
         residuals = self.split_fracs(residuals)
-
+        # ========================================
+        if not self.training:
+            with torch.no_grad():
+                # 记录原始残差流：形状为 [Batch, Seq, Streams, Dim]
+                self.last_full_residuals = residuals.detach().clone()
+        # ========================================
         # norm
 
         normed = self.norm(residuals) 
@@ -469,24 +496,29 @@ class ManifoldConstrainedHyperConnections(Module):
         else:
             # 正常模式：跑原来的 Sinkhorn 约束
             alpha_residual = self.residual_mix_constraint_fn(alpha_residual)
+
         # =====================================================================
-        # === [修正版：一站式保存 Alpha 的 3 种状态，确保兼容与 3x3 绘图] ===
+        # === [核心修复：兼容任意 num_fracs 的快照保存逻辑] ===
         # =====================================================================
-        # === [核心修复：Alpha 抓取逻辑] ===
         with torch.no_grad():
-            # 兼容性部分：始终抓取最终值，用于 Rank 监控，不卡编译
+            # 兼容性部分：始终抓取最终值，用于 Rank 监控
+            # 当 f>1 时，矩阵是 [S*F, S*F]，依然是方阵，完全兼容你的 rank 计算
             self.last_alpha_pre = alpha_pre.detach().clone()[0, 0, 0]
             self.last_alpha_residual = alpha_residual.detach().clone()[0, 0, 0]
 
-            # 分析性部分：仅在 evaluate/generate 时运行，彻底避开编译卡顿
+            # 分析性部分：仅在 evaluate/generate 时运行
             if not self.training:
                 # 第一列：纯静态基准 (Sigmoid / Sinkhorn)
+                # static_alpha 形状为 [S*F, V*F + S*F]
                 self.last_alpha_pre_static = torch.sigmoid(self.static_alpha[:, :num_input_views_fracs]).detach().clone()
                 res_static_logits = self.static_alpha[:, num_input_views_fracs:].unsqueeze(0)
                 self.last_alpha_residual_static = self.residual_mix_constraint_fn(res_static_logits).detach().clone()[0]
                 
-                # 第二列：动态偏移量 (这就是模型针对图片的实时调整，已经乘过一次 scale 了，不要再乘)
+                # 第二列：动态偏移量
+                # dynamic_alpha 形状为 [P, Batch, Seq, S*F, Mix_Fracs]
+                # 取 [0, 0, 0] 后得到 [S*F, Mix_Fracs]，完美兼容后续作图
                 self.last_dynamic_alpha_adj = dynamic_alpha.detach().clone()[0, 0, 0]
+        # =====================================================================
         alpha = cat((alpha_pre, alpha_residual), dim = -1)
 
         if self.has_dynamic_alpha_proposals:
@@ -507,20 +539,23 @@ class ManifoldConstrainedHyperConnections(Module):
             beta = dynamic_beta + self.static_beta.float()
             beta = beta.sigmoid() * 2
 
+            # 找到 width_connection 函数末尾保存快照的地方
             # === [核心修复：Beta 抓取逻辑] ===
             with torch.no_grad():
-                # 兼容性部分：始终抓取
-                self.last_beta_post = beta.detach().clone()[0, 0]
+                # beta 形状为 [B, L, S, F, F]
+                # 展平为 [S*F, F]，严谨地代表从“分支 Fractions”到“各流 Fractions”的映射
+                b_val = beta.detach().clone()[0, 0] 
+                self.last_beta_post = rearrange(b_val, 's f1 f2 -> (s f2) f1')
 
-                # 分析性部分
                 if not self.training:
-                    # 第一列：纯静态基准
-                    self.last_beta_post_static = (torch.sigmoid(self.static_beta) * 2).detach().clone()
+                    # 静态 Beta: [S, F, 1] -> 复制/广播并展平为 [S*F, F]
+                    # 逻辑：每一行代表一个分块受到的固定缩放
+                    s_beta = (torch.sigmoid(self.static_beta) * 2).detach().clone()
+                    self.last_beta_post_static = repeat(s_beta, 's f 1 -> (s f) f_out', f_out = fracs)
                     
-                    # 第二列：动态偏移量 (修正点：移除多余的乘法！)
-                    # 直接存上面的 dynamic_beta，它代表了对 Logit 的真实加成
-                    self.last_dynamic_beta_adj = dynamic_beta.detach().clone()[0, 0]
-            # =================================
+                    # 动态 Beta: [B, L, S, F, F] -> [S*F, F]
+                    d_beta = dynamic_beta.detach().clone()[0, 0]
+                    self.last_dynamic_beta_adj = rearrange(d_beta, 's f1 f2 -> (s f2) f1')
 
         mix_h = einsum(alpha, residuals.float(), '... s f tf, ... s f d -> ... tf d')
 
@@ -844,7 +879,7 @@ class FinalLayer(nn.Module):
 
 class JiTBlock(nn.Module):
     def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, attn_drop=0.0, proj_drop=0.0, 
-                 num_streams=4, layer_index=0, finetune_mode=False, fix_hres_identity=False):
+                 num_streams=4, layer_index=0, finetune_mode=False, fix_hres_identity=False,num_fracs=1):
         super().__init__()
         self.norm1 = RMSNorm(hidden_size, eps=1e-6)
         self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, qk_norm=True,
@@ -864,7 +899,8 @@ class JiTBlock(nn.Module):
             layer_index=layer_index * 2, 
             dropout=proj_drop,
             finetune_mode=finetune_mode, # <--- 传入
-            fix_hres_identity=fix_hres_identity # <--- 传入
+            fix_hres_identity=fix_hres_identity, # <--- 传入
+            num_fracs=num_fracs # <--- 传给 mHC
         )
         self.mhc_mlp = ManifoldConstrainedHyperConnections(
             num_residual_streams=num_streams,
@@ -872,7 +908,8 @@ class JiTBlock(nn.Module):
             layer_index=layer_index * 2 + 1,
             dropout=proj_drop,
             finetune_mode=finetune_mode, # <--- 传入
-            fix_hres_identity=fix_hres_identity # <--- 传入
+            fix_hres_identity=fix_hres_identity, # <--- 传入
+            num_fracs=num_fracs # <--- 传给 mHC
         )
 
     @torch.compile
@@ -934,10 +971,12 @@ class JiT(nn.Module):
         in_context_start=8,
         num_streams=4, # 默认流数
         finetune_mode=False,
-        fix_hres_identity=False # <--- 新增
+        fix_hres_identity=False, # <--- 新增
+        num_fracs=1,  # <--- 新增
     ):
         super().__init__()
         self.num_streams = num_streams # 保存流数
+        self.num_fracs = num_fracs # <--- 存储
         self.in_channels = in_channels
         self.out_channels = in_channels
         self.patch_size = patch_size
@@ -989,6 +1028,7 @@ class JiT(nn.Module):
                      finetune_mode=self.finetune_mode,
                      fix_hres_identity=self.fix_hres_identity, # <--- 传给 Block
                      num_streams=num_streams,
+                     num_fracs=num_fracs, # <--- 传给 Block
                      layer_index=i)
             for i in range(depth)
         ])

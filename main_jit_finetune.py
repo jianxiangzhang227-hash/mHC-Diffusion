@@ -38,6 +38,7 @@ def get_args_parser():
     # architecture
     parser.add_argument('--num_streams', default=4, type=int,
                         help='Number of residual streams for mHC architecture')
+    parser.add_argument('--num_fracs', default=1, type=int, help='Number of fractional channel splits')
     parser.add_argument('--model', default='JiT-B/16', type=str, metavar='MODEL',
                         help='Name of the model to train')
     parser.add_argument('--img_size', default=256, type=int, help='Image size')
@@ -704,7 +705,17 @@ def main(args):
                         epoch_name="best", # 强制保存为 checkpoint-best.pth
                         best_fid=best_fid   # 传入当前的最佳 FID
                     )
-                    
+                    # 2. 【关键新增】：同步最佳权重到 WandB 云端
+                    if args.use_wandb and wandb.run is not None:
+                        # 构造本地文件路径（确保与 save_model 逻辑一致）
+                        best_ckpt_local_path = os.path.join(args.output_dir, "checkpoint-best.pth")
+                        
+                        if os.path.exists(best_ckpt_local_path):
+                            # 使用 wandb.save 上传
+                            # base_path 设置为 output_dir 可以让云端目录结构更整洁
+                            # policy="now" 表示立即开始上传，不等待训练结束
+                            wandb.save(best_ckpt_local_path, base_path=args.output_dir, policy="now")
+                            print(f">>> [WANDB] Successfully synced best model to cloud: {best_ckpt_local_path}")
                     # 同步到 WandB 的汇总面板，方便直观查看
                     if wandb.run is not None:
                         wandb.run.summary["best_fid"] = best_fid

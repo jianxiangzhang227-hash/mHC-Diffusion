@@ -17,7 +17,8 @@ class Denoiser(nn.Module):
             proj_drop=args.proj_dropout,
             finetune_mode=getattr(args, 'finetune', False), # <--- 获取外部传入的标志
             num_streams=getattr(args, 'num_streams', 4), # <--- 添加这行，把参数传给 JiT
-            fix_hres_identity=getattr(args, 'fix_hres_identity', False) # <--- 新增这行
+            fix_hres_identity=getattr(args, 'fix_hres_identity', False) ,# <--- 新增这行
+            num_fracs=getattr(args, 'num_fracs', 1)   # <--- 必须新增这一行
         )
         self.img_size = args.img_size
         self.num_classes = args.class_num

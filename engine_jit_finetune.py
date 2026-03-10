@@ -48,163 +48,175 @@ def cka_linear_gpu(x, y):
 
 def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
     if wandb.run is None: return
-    # =====================================================================
-    # [核心修改]：根据训练模式自动生成文件夹前缀
-    # =====================================================================
-    mode_suffix = ""
-    if getattr(args, 'train_static_only', False):
-        mode_suffix = "_static"
-    elif getattr(args, 'train_dynamic_only', False):
-        mode_suffix = "_dynamic"
     
-    # 最终文件夹名称：例如 CKA_Analysis_static 或 CKA_Analysis
+    # 获取动态前缀
+    mode_suffix = "_static" if getattr(args, 'train_static_only', False) else ("_dynamic" if getattr(args, 'train_dynamic_only', False) else "")
     folder_prefix = f"CKA_Analysis{mode_suffix}"
-    # =====================================================================
-    print(f">>> [WANDB] Starting GPU-Accelerated CKA Analysis for {step_tag} step...")
+    
+    print(f">>> [WANDB] Starting Fully GPU-Accelerated CKA Analysis for {step_tag} step...")
     
     try:
-        # 1. 获取基础配置
         m = model.module if hasattr(model, 'module') else model
         blocks = m.net.blocks
         num_layers = len(blocks)
         base_seq_len = (m.net.input_size // m.net.patch_size) ** 2
         
-        # 2. 数据收集 (严格保持在 GPU 上)
-        layer_features = [] 
+        # 探测基础架构信息
+        sample_mhc = blocks[0].mhc_attn
+        n_streams = sample_mhc.num_residual_streams
+        n_fracs = getattr(sample_mhc, 'num_fracs', 1)
+        micro_count = n_streams * n_fracs
+
+        # 存储特征：这些张量将保留在 GPU 上
+        macro_features = [] # 预期形状: [S, N, D]
+        micro_features = [] # 预期形状: [SF, N, Sub_D]
+        
         for b_idx in range(num_layers):
-            # 获取 [B, L, S, D]
-            f = blocks[b_idx].mhc_attn.last_full_residuals
-            # 维度对齐：剥离 In-context 保持 256
-            if f.shape[1] > base_seq_len:
-                f = f[:, -base_seq_len:, :, :]
-            # 转换形状为 [S, (B*L), D]
-            s, d = f.shape[2], f.shape[3]
-            f_ready = f.permute(2, 0, 1, 3).reshape(s, -1, d)
-            layer_features.append(f_ready)
+            mhc_layer = blocks[b_idx].mhc_attn
+            # 关键：保留在 GPU，仅转换精度为 float32 保证 CKA 稳定性
+            f_raw = mhc_layer.last_full_residuals.to(torch.float32) 
+            
+            # Debug 确定的形状: [B, L, S, F, Sub_D]
+            b_size, l_size, s_size, f_size, sub_d = f_raw.shape
+            
+            # --- 视角 A：宏观流 (Macro) ---
+            # 合并 F 和 Sub_D 维度 -> [B, L, S, D]
+            f_macro_4d = f_raw.reshape(b_size, l_size, s_size, f_size * sub_d)
+            
+            # 序列截断 (处理 In-context)
+            if l_size > base_seq_len:
+                f_macro_4d = f_macro_4d[:, -base_seq_len:, :, :]
+                f_micro_raw = f_raw[:, -base_seq_len:, :, :, :]
+                current_l = base_seq_len
+            else:
+                f_micro_raw = f_raw
+                current_l = l_size
+            
+            n_samples = b_size * current_l
 
-        n_streams = layer_features[0].shape[0]
-        device = layer_features[0].device
+            # 整理为 [S, (B*L), D] 并保存在列表（仍在 GPU）
+            macro_features.append(f_macro_4d.permute(2, 0, 1, 3).reshape(s_size, n_samples, -1))
+            
+            # --- 视角 B：微观分块 (Micro) ---
+            # [B, L, S, F, Sub_D] -> [S, F, B, L, Sub_D] -> [S*F, (B*L), Sub_D]
+            f_micro = f_micro_raw.permute(2, 3, 0, 1, 4).reshape(s_size * f_size, n_samples, sub_d)
+            micro_features.append(f_micro)
+
+        # 获取当前运行的 GPU 设备
+        device = macro_features[0].device
 
         # =====================================================================
-        # 3. 核心计算逻辑 (GPU 密集阵列运算)
+        # 1. 核心计算：层间 CKA (基于 Macro 特征) - 全 GPU 执行
         # =====================================================================
-        # 初始化结果矩阵
         cka_merged_gpu = torch.zeros((num_layers, num_layers), device=device)
         cka_concat_gpu = torch.zeros((num_layers, num_layers), device=device)
 
         with torch.no_grad():
             for i in range(num_layers):
                 for j in range(i, num_layers):
-                    # --- 视角 A: 融合视角 (Mean over streams) ---
-                    fi_m, fj_m = layer_features[i].mean(dim=0), layer_features[j].mean(dim=0)
+                    # 融合视角: 所有的流取平均
+                    fi_m, fj_m = macro_features[i].mean(dim=0), macro_features[j].mean(dim=0)
                     sim_m = cka_linear_gpu(fi_m, fj_m)
                     cka_merged_gpu[i, j] = cka_merged_gpu[j, i] = sim_m
 
-                    # --- 视角 B: 特征拓宽视角 (Concat streams) ---
+                    # 拓宽视角: 所有的流横向拼接
                     # [S, N, D] -> [N, S*D]
-                    fi_c = layer_features[i].permute(1, 0, 2).reshape(layer_features[i].shape[1], -1)
-                    fj_c = layer_features[j].permute(1, 0, 2).reshape(layer_features[j].shape[1], -1)
+                    fi_c = macro_features[i].permute(1, 0, 2).reshape(n_samples, -1)
+                    fj_c = macro_features[j].permute(1, 0, 2).reshape(n_samples, -1)
                     sim_c = cka_linear_gpu(fi_c, fj_c)
                     cka_concat_gpu[i, j] = cka_concat_gpu[j, i] = sim_c
 
         # =====================================================================
-        # 4. 流间解耦计算 (Intra-layer Stream CKA)
+        # 2. 核心计算：解耦 CKA - 全 GPU 执行
         # =====================================================================
-        intra_mats = []
-        if n_streams > 1:
-            for i in range(num_layers):
-                s_sim_gpu = torch.zeros((n_streams, n_streams), device=device)
-                for s1 in range(n_streams):
-                    for s2 in range(s1, n_streams):
-                        sim_s = cka_linear_gpu(layer_features[i][s1], layer_features[i][s2])
-                        s_sim_gpu[s1, s2] = s_sim_gpu[s2, s1] = sim_s
-                intra_mats.append(s_sim_gpu.cpu().numpy())
+        macro_intra_mats = []
+        micro_intra_mats = []
+        
+        with torch.no_grad():
+            # 宏观流解耦 (S x S)
+            if n_streams > 1:
+                for i in range(num_layers):
+                    s_sim_gpu = torch.zeros((n_streams, n_streams), device=device)
+                    for s1 in range(n_streams):
+                        for s2 in range(s1, n_streams):
+                            sim_s = cka_linear_gpu(macro_features[i][s1], macro_features[i][s2])
+                            s_sim_gpu[s1, s2] = s_sim_gpu[s2, s1] = sim_s
+                    macro_intra_mats.append(s_sim_gpu.cpu().numpy())
+            
+            # 微观切片解耦 (SF x SF)
+            if n_fracs > 1:
+                for i in range(num_layers):
+                    m_sim_gpu = torch.zeros((micro_count, micro_count), device=device)
+                    for m1 in range(micro_count):
+                        for m2 in range(m1, micro_count):
+                            sim_m = cka_linear_gpu(micro_features[i][m1], micro_features[i][m2])
+                            m_sim_gpu[m1, m2] = m_sim_gpu[m2, m1] = sim_m
+                    micro_intra_mats.append(m_sim_gpu.cpu().numpy())
 
-        # 将层间计算结果挪回 CPU 进行绘图 
+        # 将层间结果挪回 CPU
         cka_merged_np = cka_merged_gpu.cpu().numpy()
         cka_concat_np = cka_concat_gpu.cpu().numpy()
 
         # =====================================================================
-        # 5. 绘图与上传 (高分辨率、4位小数、自适应大方格版)
+        # 3. 绘图与上传 (高分辨率、4位小数、自适应字体)
         # =====================================================================
-        # 增加绘图配置，确保 4 位小数有足够的横向空间
-        # 对于 12x12 的矩阵，将 figsize 宽度拉开，设置 square=True 保持方格
-        fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(24, 11)) 
-        
-        # 视角 A: 融合视角
-        sns.heatmap(cka_merged_np, 
-                    cmap="magma", 
-                    ax=ax1, 
-                    vmin=0, 
-                    vmax=1, 
-                    annot=True, 
-                    fmt=".4f", 
-                    annot_kws={"size": 9}, # 缩小字体以适应 4 位小数
-                    linewidths=0.5,        # 增加格子边框线
-                    square=True,           # 强制方格
-                    cbar_kws={"shrink": 0.8})
-        ax1.set_title("Inter-layer Similarity: Merged Streams", fontsize=14, pad=20)
-
-        # 视角 B: 拓宽视角
-        sns.heatmap(cka_concat_np, 
-                    cmap="viridis", 
-                    ax=ax2, 
-                    vmin=0, 
-                    vmax=1, 
-                    annot=True, 
-                    fmt=".4f", 
-                    annot_kws={"size": 9}, 
-                    linewidths=0.5, 
-                    square=True,
-                    cbar_kws={"shrink": 0.8})
-        ax2.set_title("Inter-layer Similarity: Concatenated Streams", fontsize=14, pad=20)
-        
-        fig_inter.suptitle(f"CKA Full Feature Analysis - {step_tag} Step - Epoch {epoch}", fontsize=22, y=0.98)
-        
         log_dict = {}
-        # 高 DPI 保存，防止 WandB 端图片模糊
+        
+        # --- 视角 1：层间宏观对比 ---
+        fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(24, 11)) 
+        sns.heatmap(cka_merged_np, cmap="magma", ax=ax1, vmin=0, vmax=1, annot=True, fmt=".4f", 
+                    annot_kws={"size": 9}, square=True, cbar_kws={"shrink": 0.8})
+        ax1.set_title("Inter-layer Similarity: Merged Macro Streams", fontsize=16)
+
+        sns.heatmap(cka_concat_np, cmap="viridis", ax=ax2, vmin=0, vmax=1, annot=True, fmt=".4f", 
+                    annot_kws={"size": 9}, square=True, cbar_kws={"shrink": 0.8})
+        ax2.set_title("Inter-layer Similarity: Concatenated Macro Streams", fontsize=16)
+        
+        fig_inter.suptitle(f"CKA Macro Analysis - {step_tag} Step - Epoch {epoch}", fontsize=22, y=0.98)
+        
         buf_inter = io.BytesIO()
         fig_inter.savefig(buf_inter, format='png', bbox_inches='tight', dpi=150)
         buf_inter.seek(0)
         log_dict[f"{folder_prefix}/{step_tag}_step/Inter_Layer_Comparison"] = wandb.Image(Image.open(buf_inter))
 
-        # 绘制流间解耦图 (如果有)
-        if intra_mats:
+        # --- 视角 2：宏观流内解耦 (S x S) ---
+        if macro_intra_mats:
             cols = 4
             rows = (num_layers + cols - 1) // cols
-            # 同样增加 Intra-layer 的 figsize，每张子图的尺寸放大
-            fig_intra, axes = plt.subplots(rows, cols, figsize=(7*cols, 6*rows))
+            fig_macro, axes = plt.subplots(rows, cols, figsize=(6*cols, 5*rows))
             axes = axes.flatten()
             for k in range(num_layers):
-                sns.heatmap(intra_mats[k], 
-                            annot=True, 
-                            fmt=".4f", 
-                            annot_kws={"size": 12}, # 2x2或4x4矩阵，字体可以稍微大点
-                            cmap="coolwarm", 
-                            ax=axes[k], 
-                            cbar=False, 
-                            vmin=0, 
-                            vmax=1, 
-                            square=True,
-                            linewidths=1.0)
-                axes[k].set_title(f"Layer {k} Stream Similarity", fontsize=13)
-            
-            # 清理多余的空白子图
-            for k in range(num_layers, len(axes)): 
-                axes[k].axis('off')
-            
-            fig_intra.suptitle(f"Intra-layer Stream Decoupling Analysis - {step_tag}", fontsize=24, y=0.98)
-            plt.tight_layout(rect=[0, 0.03, 1, 0.96])
-            
-            buf_intra = io.BytesIO()
-            fig_intra.savefig(buf_intra, format='png', bbox_inches='tight', dpi=120)
-            buf_intra.seek(0)
-            log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_Decoupling"] = wandb.Image(Image.open(buf_intra))
+                sns.heatmap(macro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 10}, 
+                            cmap="coolwarm", ax=axes[k], vmin=0, vmax=1, square=True, cbar=False)
+                axes[k].set_title(f"Layer {k} Macro-Stream Similarity", fontsize=12)
+            for k in range(num_layers, len(axes)): axes[k].axis('off')
+            fig_macro.suptitle(f"Macro-Stream Decoupling Analysis (S={n_streams})", fontsize=22, y=0.98)
+            plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+            buf_macro = io.BytesIO(); fig_macro.savefig(buf_macro, format='png', dpi=120); buf_macro.seek(0)
+            log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_MACRO"] = wandb.Image(Image.open(buf_macro))
 
-        # 统一上传
+        # --- 视角 3：微观切片内解耦 (SF x SF) ---
+        if micro_intra_mats:
+            cols = 4
+            rows = (num_layers + cols - 1) // cols
+            # SF=16 时矩阵较大，增大画布
+            fig_micro, axes = plt.subplots(rows, cols, figsize=(8*cols, 7*rows))
+            axes = axes.flatten()
+            for k in range(num_layers):
+                # 即使是 16x16，也强制写上数字，但缩小字体
+                sns.heatmap(micro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 6}, 
+                            cmap="YlGnBu", ax=axes[k], vmin=0, vmax=1, square=True, cbar=False)
+                axes[k].set_title(f"Layer {k} Micro-Fraction Similarity", fontsize=12)
+            for k in range(num_layers, len(axes)): axes[k].axis('off')
+            fig_micro.suptitle(f"Micro-Fractional Decoupling Analysis (SF={micro_count})", fontsize=22, y=0.98)
+            plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+            buf_micro = io.BytesIO(); fig_micro.savefig(buf_micro, format='png', dpi=150); buf_micro.seek(0)
+            log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_MICRO"] = wandb.Image(Image.open(buf_micro))
+
+        # 统一上传并清理
         wandb.log(log_dict)
-        plt.close('all') # 必须彻底关闭所有画布，防止大规模训练时内存泄漏
-        print(f">>> [WANDB] CKA High-Res Deep Analysis for {step_tag} step uploaded.")
+        plt.close('all') 
+        print(f">>> [WANDB] GPU-Accelerated Dual-Level CKA Analysis for {step_tag} uploaded.")
 
     except Exception as e:
         print(f"[WANDB CKA ERROR] Critical failure: {e}")
@@ -284,93 +296,141 @@ def log_stream_features_to_wandb(model, epoch, args, layer_idx=10): # 增加 arg
         # 清理本地临时文件
         if 'npy_path' in locals() and os.path.exists(npy_path): os.remove(npy_path)
 
-def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"): # 增加 args
+def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"):
     if wandb.run is None: return
-    # --- [新增：根据模式生成后缀] ---
+    
+    # --- 根据训练模式生成后缀 ---
     mode_suffix = ""
     if getattr(args, 'train_static_only', False):
         mode_suffix = "_static"
     elif getattr(args, 'train_dynamic_only', False):
         mode_suffix = "_dynamic"
-    # ----------------------------
+    
     try:
         from PIL import ImageFont
         m = model.module if hasattr(model, 'module') else model
         blocks = m.net.blocks
         num_layers = len(blocks)
-        cell_size, gap_m, gap_group = 70, 50, 120  # 大幅提升cell_size
-        n = blocks[0].mhc_attn.num_residual_streams
         
-        group_w = (n * 3) * cell_size + gap_m * 3
-        img_w = group_w * 2 + gap_group + 200
-        layer_h = (n * 3) * cell_size + gap_m * 3
+        # 核心尺寸配置：4位小数需要 55-60 像素宽度
+        cell_size = 58  
+        gap_m = 60      
+        
+        # 动态获取当前模型的形状
+        sample_mhc = blocks[0].mhc_attn
+        n_streams = sample_mhc.num_residual_streams
+        n_fracs = getattr(sample_mhc, 'num_fracs', 1)
+        sf_dim = n_streams * n_fracs 
+        
+        # 单张图（只有一组 3x3）的宽度计算
+        # col0: n_fracs * 1, col1: sf_dim, col2: sf_dim
+        # 注意：H_res 矩阵是 sf_dim x sf_dim，它是最宽的
+        group_w = (sf_dim * 2 + n_fracs) * cell_size + gap_m * 4
+        img_w = group_w + 150 # 留出左侧 Layer 标签空间
+        
+        # 每一层的高度：容纳 3 行矩阵，每行矩阵最高 sf_dim
+        layer_h = (sf_dim * 3) * cell_size + gap_m * 4
         total_h = layer_h * num_layers + 180
 
-        canvas = Image.new('RGB', (img_w, total_h), (255, 255, 255))
-        draw = ImageDraw.Draw(canvas)
-
-        # 尝试加载更大字体，失败则用默认
+        # 尝试加载字体
         try:
-            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
-            font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 10)
+            font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 22)
+            font_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 16)
         except:
             font = ImageFont.load_default()
-            font_title = font
+            font_title = font_sub = font
 
-        mode_str = "EVAL_MODE" if is_eval else "TRAIN_MODE"
-        draw.text((20, 20), f"mHC FULL DEEP ANALYSIS - {mode_str} - Epoch {epoch}", fill=(0,0,0), font=font_title)
-        draw.text((100, 55), "--- ATTENTION MHC ROUTING ---", fill=(0,0,255), font=font_title)
-        draw.text((100 + group_w + gap_group, 55), "--- MLP MHC ROUTING ---", fill=(255,0,0), font=font_title)
+        # 分两次生成：一次 Attention，一次 MLP
+        mhc_types = [("Attention", "mhc_attn", (0, 100, 255)), ("MLP", "mhc_mlp", (255, 50, 50))]
+        
+        for type_name, attr_name, theme_color in mhc_types:
+            canvas = Image.new('RGB', (int(img_w), int(total_h)), (255, 255, 255))
+            draw = ImageDraw.Draw(canvas)
 
-        for i, block in enumerate(blocks):
-            y_base = 120 + i * layer_h
-            draw.text((10, y_base + layer_h//2), f"L{i}", fill=(0,0,0), font=font_title)
+            mode_str = "EVAL" if is_eval else "TRAIN"
+            draw.text((30, 30), f"mHC {type_name} Deep Analysis - {mode_str} - Epoch {epoch} [{step_tag}]", fill=(0,0,0), font=font_title)
+            
+            # 在顶部画出 3 列的标题
+            col_titles = ["Static Base (Sigmoid/Sinkhorn)", "Dynamic Adjustment (scaled)", "Final Constrained Mapping"]
+            # 这里的坐标需要根据列宽动态计算
+            
+            for i, block in enumerate(blocks):
+                y_base = 130 + i * layer_h
+                mhc = getattr(block, attr_name)
+                
+                # 层数标签
+                draw.text((15, y_base + (sf_dim * cell_size)), f"L{i}", fill=(0,0,0), font=font_title)
 
-            for g_idx, mhc in enumerate([block.mhc_attn, block.mhc_mlp]):
-                group_x_off = 80 + g_idx * (group_w + gap_group)
-
+                # 构造当前模块的 3x3 矩阵阵列
+                # Row 0: H_pre, Row 1: H_res, Row 2: H_post
                 mats = [
-                    [mhc.last_alpha_pre_static, mhc.last_dynamic_alpha_adj[:, :1], mhc.last_alpha_pre],
-                    [mhc.last_alpha_residual_static, mhc.last_dynamic_alpha_adj[:, 1:], mhc.last_alpha_residual],
+                    [mhc.last_alpha_pre_static, mhc.last_dynamic_alpha_adj[:, :mhc.num_input_views_fracs], mhc.last_alpha_pre],
+                    [mhc.last_alpha_residual_static, mhc.last_dynamic_alpha_adj[:, mhc.num_input_views_fracs:], mhc.last_alpha_residual],
                     [mhc.last_beta_post_static, mhc.last_dynamic_beta_adj, mhc.last_beta_post]
                 ]
 
-                for row in range(3):
-                    for col in range(3):
-                        if mats[row][col] is None: continue
-                        mat = mats[row][col].cpu().float().numpy()
+                row_labels = ["H_pre", "H_res", "H_post"]
 
-                        x_off = group_x_off + col * (n * cell_size + gap_m)
-                        y_off = y_base + row * (n * cell_size + gap_m // 2)
+                current_x = 100 # 起始 X
+                for col in range(3):
+                    max_cols_in_this_col = 0
+                    
+                    # 绘制列标题（仅在第一层画一次）
+                    if i == 0:
+                        draw.text((current_x, 90), col_titles[col], fill=theme_color, font=font_sub)
 
-                        c_count = mat.shape[1] if mat.ndim > 1 else 1
+                    for row in range(3):
+                        mat_tensor = mats[row][col]
+                        if mat_tensor is None: continue
+                        
+                        mat = mat_tensor.cpu().float().numpy()
+                        if mat.ndim == 1: mat = mat.reshape(-1, 1)
 
-                        for r in range(n):
+                        r_count, c_count = mat.shape[0], mat.shape[1]
+                        max_cols_in_this_col = max(max_cols_in_this_col, c_count)
+
+                        y_off = y_base + row * (sf_dim * cell_size + gap_m)
+                        
+                        # 行标签（仅在第一列画一次）
+                        if col == 0:
+                            draw.text((current_x - 85, y_off + (r_count * cell_size)//2 - 10), row_labels[row], fill=(100,100,100), font=font_sub)
+
+                        for r in range(r_count):
                             for c in range(c_count):
-                                v = float(mat[r, c]) if mat.ndim > 1 else float(mat[r])
-                                if g_idx == 0:
+                                v = float(mat[r, c])
+                                
+                                # 动态背景颜色
+                                if type_name == "Attention":
                                     color = (255 - int(min(abs(v)*255, 255)), 255, 255 - int(min(abs(v)*100, 255)))
                                 else:
                                     color = (255, 255 - int(min(abs(v)*150, 255)), 255 - int(min(abs(v)*150, 255)))
 
-                                x0 = x_off + c * cell_size
+                                x0 = current_x + c * cell_size
                                 y0 = y_off + r * cell_size
-                                draw.rectangle([x0, y0, x0+cell_size, y0+cell_size], fill=color, outline=(180,180,180))
-                                draw.text((x0 + 6, y0 + cell_size//2 - 8), f"{v:.4f}", fill=(0,0,0), font=font)
+                                
+                                draw.rectangle([x0, y0, x0 + cell_size, y0 + cell_size], fill=color, outline=(220, 220, 220))
+                                val_str = f"{v:.4f}"
+                                draw.text((x0 + 4, y0 + (cell_size // 2) - 6), val_str, fill=(0,0,0), font=font)
+                    
+                    current_x += max_cols_in_this_col * cell_size + gap_m
 
-        buf = io.BytesIO()
-        canvas.save(buf, format='PNG')
-        buf.seek(0)
-        # 动态构造前缀，例如 mHC_Evaluation_static 或 mHC_Evolution
-        prefix_base = "Evaluation" if is_eval else "Evolution"
-        folder_prefix = f"mHC_{prefix_base}{mode_suffix}"
-        
-        wandb.log({f"{folder_prefix}/{step_tag}_step/Full_Attn_MLP_3x3": wandb.Image(
-            Image.open(buf), caption=f"Epoch {epoch} [{step_tag}]"
-        )})
+            # 保存并上传
+            buf = io.BytesIO()
+            canvas.save(buf, format='PNG')
+            buf.seek(0)
+            
+            prefix_base = "Evaluation" if is_eval else "Evolution"
+            folder_prefix = f"mHC_{prefix_base}{mode_suffix}/{type_name}"
+            
+            wandb.log({f"{folder_prefix}/{step_tag}_step": wandb.Image(
+                Image.open(buf), caption=f"Epoch {epoch} {type_name} mHC - 4 Decimal Precision"
+            )})
+
+        print(f">>> [WANDB] Separated Attention & MLP Analysis uploaded.")
 
     except Exception as e:
-        print(f"Plot Error: {e}")
+        print(f"[MHC PLOT ERROR] Critical failure: {e}")
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch, 
                     log_writer=None, args=None):
