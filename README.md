@@ -156,4 +156,8 @@ pip install six
 
 pip install wandb
 
+pip install --upgrade tensorboard
+
 pip install matplotlib==3.6.3 seaborn==0.12.2 pandas==1.5.3 numpy==1.22.3
+
+
