@@ -93,13 +93,12 @@ class Denoiser(nn.Module):
             z = stepper(z, t, t_next, labels)
             # ---- 新增：在第1步、中间步后保存快照 ----
             if i == 0:
-                self.mhc_snapshot_first = self._snapshot_mhc_matrices()
+                self.mhc_snapshot_first = self._get_complete_step_snapshot()
             if i == mid_step:
-                self.mhc_snapshot_middle = self._snapshot_mhc_matrices()
+                self.mhc_snapshot_middle = self._get_complete_step_snapshot()
         # last step euler
         z = self._euler_step(z, timesteps[-2], timesteps[-1], labels)
-        # ---- 新增：最后一步后保存快照 ----
-        self.mhc_snapshot_last = self._snapshot_mhc_matrices()
+        self.mhc_snapshot_last = self._get_complete_step_snapshot()
         return z
 
     @torch.no_grad()
@@ -150,18 +149,19 @@ class Denoiser(nn.Module):
             if src.requires_grad:
                 targ.detach().mul_(self.ema_decay2).add_(src, alpha=1 - self.ema_decay2)
 
-    def _snapshot_mhc_matrices(self):
-        """深拷贝当前所有 block 的 mHC last_* 矩阵，返回快照 dict"""
+    def _get_complete_step_snapshot(self):
+        """抓取该步数的所有关键信息（控制参数+特征数据）"""
         snapshot = {}
         for i, block in enumerate(self.net.blocks):
             for name, mhc in [("mhc_attn", block.mhc_attn), ("mhc_mlp", block.mhc_mlp)]:
-                mhc = block.mhc_attn
-                for attr in [
-                    "last_alpha_pre_static", "last_dynamic_alpha_adj",
-                    "last_alpha_pre", "last_alpha_residual_static",
-                    "last_alpha_residual", "last_beta_post_static",
-                    "last_dynamic_beta_adj", "last_beta_post"
-                ]:
+                # 必须包含这些属性
+                attrs = [
+                    "last_alpha_pre_static", "last_dynamic_alpha_adj", "last_alpha_pre",
+                    "last_alpha_residual_static", "last_alpha_residual", 
+                    "last_beta_post_static", "last_dynamic_beta_adj", "last_beta_post",
+                    "last_full_residuals", "last_input_residuals" # <--- 必须有这两个
+                ]
+                for attr in attrs:
                     val = getattr(mhc, attr, None)
                     if val is not None:
                         snapshot[(i, name, attr)] = val.detach().clone()

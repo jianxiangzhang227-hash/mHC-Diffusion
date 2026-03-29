@@ -220,37 +220,42 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
 
     except Exception as e:
         print(f"[WANDB CKA ERROR] Critical failure: {e}")
-
-def log_stream_features_to_wandb(model, epoch, args, layer_idx=10): # 增加 args
+def log_stream_features_to_wandb(model, epoch, args, layer_idx=10, step_tag="last"): # <--- 增加 step_tag 参数
     if wandb.run is None: return
-    # --- [新增：根据模式生成后缀] ---
-    mode_suffix = ""
-    if getattr(args, 'train_static_only', False):
-        mode_suffix = "_static"
-    elif getattr(args, 'train_dynamic_only', False):
-        mode_suffix = "_dynamic"
     
-    folder_name = f"Layer_Input_Features{mode_suffix}"
+    # --- [根据模式和步数生成动态路径] ---
+    mode_suffix = "_static" if getattr(args, 'train_static_only', False) else ("_dynamic" if getattr(args, 'train_dynamic_only', False) else "")
+    
+    # 路径格式：Features_static/first_step/Layer_10
+    folder_name = f"Features{mode_suffix}/{step_tag}_step"
     # ----------------------------
-    print(f">>> [WANDB] Extracting full stream features from Layer {layer_idx}...")
+    
+    print(f">>> [WANDB] Extracting full stream features from Layer {layer_idx} at {step_tag} step...")
     
     try:
         # 1. 抓取数据并精确重塑
         m = model.module if hasattr(model, 'module') else model
         target_mhc = m.net.blocks[layer_idx].mhc_attn
-        if not hasattr(target_mhc, 'last_input_residuals'): return
+        if not hasattr(target_mhc, 'last_input_residuals'): 
+            print(f"    [SKIP] Layer {layer_idx} has no last_input_residuals.")
+            return
         
+        # 确保从 GPU 抓取并转为 float
         raw_res = target_mhc.last_input_residuals.detach().cpu().float()
-        res_permuted = raw_res.permute(0, 2, 1, 3)
+        
+        # 处理多流数据 [B, L, S, ...] -> [S, L, D]
+        # 注意：这里保持你原本的 reshape 逻辑，只在第一张图（Batch 0）上做展示
+        res_permuted = raw_res.permute(0, 2, 1, 3) # [B, S, L, D]
         streams_data = res_permuted[0].numpy()
 
         n_streams, seq_len, hidden_dim = streams_data.shape
         print(f"    -> Extracted Shape: {streams_data.shape} (S, L, D)")
 
-        # 2. 绘制 SVG 矢量图 (使用 matplotlib)
+        # 2. 绘制图表
         fig, axes = plt.subplots(nrows=n_streams, ncols=1, figsize=(20, 4 * n_streams), 
                                  gridspec_kw={'hspace': 0.4})
-        fig.suptitle(f"Layer {layer_idx} Input Streams (Epoch {epoch})", fontsize=24)
+        # 标题加入 step_tag 信息
+        fig.suptitle(f"Layer {layer_idx} Input Streams ({step_tag}) - Epoch {epoch}", fontsize=24)
         
         global_vmax = np.percentile(np.abs(streams_data), 99.5)
         if global_vmax < 1e-6: global_vmax = 1e-6
@@ -266,35 +271,32 @@ def log_stream_features_to_wandb(model, epoch, args, layer_idx=10): # 增加 arg
         
         ax.set_xlabel("Feature Dimension")
         
-        # 3. 将图像渲染为 PNG 格式并存入内存
+        # 3. 将图像渲染为内存对象
         png_buf = io.BytesIO()
-        plt.savefig(png_buf, format='png', dpi=100, bbox_inches='tight') # 高 DPI 保证清晰度
-        fig.savefig(f"layer_{layer_idx}_features.svg")
+        plt.savefig(png_buf, format='png', dpi=100, bbox_inches='tight') 
         png_buf.seek(0)
-        plt.close(fig)
-        
-        # 将原始数据保存为 .npy 文件
-        npy_path = f"layer_{layer_idx}_features_raw.npy"
-        np.save(npy_path, streams_data)
         
         # 4. 上传到 WandB
-        # 直接上传 PNG 内存对象
-        # 使用动态生成的 folder_name
+        # 这里的 Key 加入了 step_tag，防止不同阶段的图片在网页端互相覆盖
         wandb.log({
-            f"{folder_name}/Layer_{layer_idx}": wandb.Image(Image.open(png_buf), caption=f"Epoch {epoch}"),
+            f"{folder_name}/Layer_{layer_idx}": wandb.Image(Image.open(png_buf), caption=f"Epoch {epoch} - {step_tag}"),
             "epoch": epoch
         })
         
-        # 上传原始数据文件
-        wandb.save(npy_path, policy="now")
+        # 将原始数据保存为 .npy 文件 (文件名也加入 step_tag 防止冲突)
+        npy_filename = f"layer_{layer_idx}_{step_tag}_features_raw.npy"
+        np.save(npy_filename, streams_data)
+        wandb.save(npy_filename, policy="now")
         
-        print(">>> [WANDB] Feature PNG and Raw .npy uploaded.")
+        plt.close(fig) # 释放内存
+        print(f">>> [WANDB] {step_tag} step Feature log uploaded.")
         
     except Exception as e:
         print(f"[WANDB ERROR] Feature log failed: {e}")
     finally:
         # 清理本地临时文件
-        if 'npy_path' in locals() and os.path.exists(npy_path): os.remove(npy_path)
+        if 'npy_filename' in locals() and os.path.exists(npy_filename): 
+            os.remove(npy_filename)
 
 def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"):
     if wandb.run is None: return
@@ -624,10 +626,17 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
                 snapshot = getattr(m, snapshot_attr, None)
                 if snapshot is not None:
                     m._restore_mhc_matrices(snapshot)
+                    
+                    # 1. 可视化 Alpha/Beta 矩阵
                     log_mhc_matrices_to_wandb(m, epoch, args, is_eval=True, step_tag=step_tag)
-                    # 3. [新增]：绘制完整版 CKA 分析图
-                    # 包含：层间融合视角、层间拓宽视角、流间解耦视角
+                    
+                    # 2. 绘制层间和流间 CKA 分析图
                     log_cka_deep_analysis(m, epoch, args, step_tag=step_tag)
+                    
+                    # --- [建议移入这里]：观察 Layer 10 的特征分布是如何随扩散步变化的 ---
+                    # 这样你就能看到“噪声”是如何慢慢变成“结构”的
+                    print(f">>> [EVAL] Extracting Stream Features for {step_tag} step (Layer 10)...")
+                    log_stream_features_to_wandb(m, epoch, args, layer_idx=10, step_tag=step_tag) 
 
             # 恢复成 last_step 状态（保持一致性）
             if hasattr(m, "mhc_snapshot_last") and m.mhc_snapshot_last is not None:

@@ -1,4 +1,3 @@
-# 这个代码是用来跑jit的原始模型，没有加mhc
 import argparse
 import datetime
 import numpy as np
@@ -23,15 +22,6 @@ import zipfile
 import io
 from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
 from torch.utils.data import Dataset # 你的代码片段里有这个
-
-# 添加wandb支持
-try:
-    import wandb
-    WANDB_AVAILABLE = True
-except ImportError:
-    WANDB_AVAILABLE = False
-    print("Warning: wandb not available. Install with: pip install wandb")
-
 def get_args_parser():
     parser = argparse.ArgumentParser('JiT', add_help=False)
 
@@ -120,24 +110,15 @@ def get_args_parser():
     parser.add_argument('--dist_on_itp', action='store_true')
     parser.add_argument('--dist_url', default='env://',
                         help='URL used to set up distributed training')
-
     # wandb arguments
-    parser.add_argument('--use_wandb', action='store_true',
-                        help='Use Weights & Biases for logging')
-    parser.add_argument('--wandb_project', default='jit-training', type=str,
-                        help='W&B project name')
-    parser.add_argument('--wandb_entity', default=None, type=str,
-                        help='W&B entity (username or team name)')
-    parser.add_argument('--wandb_run_name', default=None, type=str,
-                        help='W&B run name (auto-generated if not specified)')
-    parser.add_argument('--wandb_log_images', action='store_true',
-                        help='Log generated images to W&B')
-    parser.add_argument('--wandb_log_model', action='store_true',
-                        help='Log model checkpoints to W&B as artifacts')
-    parser.add_argument('--wandb_id', default=None, type=str, 
-                        help='手动指定wandb的运行ID。如果想恢复之前的实验，请传入之前的ID')
-
+    parser.add_argument('--use_wandb', action='store_true')
+    parser.add_argument('--wandb_project', default='JiT-Base', type=str)
+    parser.add_argument('--wandb_run_name', default=None, type=str)
+    parser.add_argument('--wandb_id', default=None, type=str, help='WandB Run ID for resuming')
+    parser.add_argument('--wandb_log_model', action='store_true')
     return parser
+
+
 class ZipDataset(Dataset):
     def __init__(self, image_path='/blob/hwq/data/imagenet/train.zip', label_path='/blob/hwq/data/imagenet/train_map.txt', transform=None):
         self.image_path = image_path
@@ -163,7 +144,6 @@ class ZipDataset(Dataset):
             image = self.transforms(image)
             
         return image, label
-
 def main(args):
     misc.init_distributed_mode(args)
     print('Job directory:', os.path.dirname(os.path.realpath(__file__)))
@@ -181,29 +161,26 @@ def main(args):
     num_tasks = misc.get_world_size()
     global_rank = misc.get_rank()
 
-    # Initialize wandb (only on main process)
-    if global_rank == 0 and args.use_wandb:
-        # Generate run name if not provided
-        if args.wandb_run_name is None:
-            args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}_lr{args.lr if args.lr else args.blr}"
-        
-        wandb.init(
-            project=args.wandb_project,
-            entity=args.wandb_entity,
-            name=args.wandb_run_name,
-            id=args.wandb_id,                # 这里指定 ID
-            resume="allow",           # 必须配合 allow 才能实现“存在即续传，不存在即新建”            
-            config=vars(args),
-            dir=args.output_dir
-        )
-
     # Set up TensorBoard logging (only on main process)
     if global_rank == 0 and args.output_dir is not None:
         os.makedirs(args.output_dir, exist_ok=True)
         log_writer = SummaryWriter(log_dir=args.output_dir)
     else:
         log_writer = None
-
+    # --- 插入开始 ---
+    if args.use_wandb and global_rank == 0:
+        import wandb
+        wandb.init(
+            project=args.wandb_project,
+            name=args.wandb_run_name,
+            id=args.wandb_id,    # 支持传入之前的 ID 续传
+            resume="allow",
+            config=vars(args)
+        )
+        # 定义指标映射
+        wandb.define_metric("fid", step_metric="epoch")
+        wandb.define_metric("is", step_metric="epoch")
+    # --- 插入结束 ---
     # Data augmentation transforms
     transform_train = transforms.Compose([
         transforms.Lambda(lambda img: center_crop_arr(img, args.img_size)),
@@ -222,7 +199,6 @@ def main(args):
         transform=transform_train
     )
     print(dataset_train)
-
     sampler_train = torch.utils.data.DistributedSampler(
         dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
     )
@@ -263,7 +239,7 @@ def main(args):
     param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
     optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
     print(optimizer)
-
+    best_fid = float('inf')
     # Resume from checkpoint if provided
     checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
     if checkpoint_path and os.path.exists(checkpoint_path):
@@ -280,6 +256,15 @@ def main(args):
             optimizer.load_state_dict(checkpoint['optimizer'])
             args.start_epoch = checkpoint['epoch'] + 1
             print("Loaded optimizer & scaler state!")
+        # --- [修改后的读取逻辑] ---
+        if 'best_fid' in checkpoint and checkpoint['best_fid'] is not None:
+            best_fid = checkpoint['best_fid']
+            print(f"--- Resumed best_fid: {best_fid:.4f} from checkpoint ---")
+        else:
+            # 如果不存在或者值为 None，则保持为无穷大
+            best_fid = float('inf')
+            print("--- No valid best_fid found in checkpoint, initializing to inf ---")
+        # ------------------------
         del checkpoint
     else:
         model_without_ddp.ema_params1 = copy.deepcopy(list(model_without_ddp.parameters()))
@@ -313,15 +298,7 @@ def main(args):
                 epoch=epoch,
                 epoch_name="last"
             )
-            if global_rank == 0 and args.use_wandb and args.wandb_log_model:
-                # 这里的路径必须和 misc.save_model 保存的路径一致，通常是 checkpoint-last.pth
-                checkpoint_path = os.path.join(args.output_dir, "checkpoint-last.pth")
-                
-                if os.path.exists(checkpoint_path):
-                    # 使用 wandb.save 会自动覆盖云端的旧文件，只保留最新的一份
-                    # policy="live" 表示文件一更新就上传
-                    wandb.save(checkpoint_path, base_path=args.output_dir, policy="live")
-                    print(f">>> Successfully synced {checkpoint_path} to W&B at epoch {epoch}")
+
         if epoch % 100 == 0 and epoch > 0:
             misc.save_model(
                 args=args,
@@ -334,7 +311,21 @@ def main(args):
         if args.online_eval and (epoch % args.eval_freq == 0 or epoch + 1 == args.epochs):
             torch.cuda.empty_cache()
             with torch.no_grad():
-                evaluate(model_without_ddp, args, epoch, batch_size=args.gen_bsz, log_writer=log_writer)
+                # 修改 evaluate 接收返回值
+                current_fid = evaluate(model_without_ddp, args, epoch, batch_size=args.gen_bsz, log_writer=log_writer)
+            
+            # --- 插入开始 ---
+            if global_rank == 0:
+                if current_fid < best_fid:
+                    best_fid = current_fid
+                    print(f"*** NEW BEST FID: {best_fid:.4f} ***")
+                    misc.save_model(
+                        args=args, model_without_ddp=model_without_ddp, optimizer=optimizer,
+                        epoch=epoch, epoch_name="best", best_fid=best_fid
+                    )
+                    if args.use_wandb:
+                        wandb.run.summary["best_fid"] = best_fid
+            # --- 插入结束 ---
             torch.cuda.empty_cache()
 
         if misc.is_main_process() and log_writer is not None:
@@ -344,7 +335,11 @@ def main(args):
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time:', total_time_str)
 
-
+    # --- 插入开始 ---
+    if args.use_wandb and global_rank == 0:
+        import wandb
+        wandb.finish()
+    # --- 插入结束 ---
 if __name__ == '__main__':
     args = get_args_parser().parse_args()
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)

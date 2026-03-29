@@ -36,7 +36,9 @@ class Denoiser(nn.Module):
         self.steps = args.num_sampling_steps
         self.cfg_scale = args.cfg
         self.cfg_interval = (args.interval_min, args.interval_max)
-
+        # --- 插入开始 ---
+        self.step_snapshots = {}
+        # --- 插入结束 ---
     def drop_labels(self, labels):
         drop = torch.rand(labels.shape[0], device=labels.device) < self.label_drop_prob
         out = torch.where(drop, torch.full_like(labels, self.num_classes), labels)
@@ -63,7 +65,18 @@ class Denoiser(nn.Module):
         loss = loss.mean(dim=(1, 2, 3)).mean()
 
         return loss
+    def _get_block_snapshots(self):
+        """抓取所有 Block 当前的特征快照"""
+        snapshot = {}
+        for i, block in enumerate(self.net.blocks):
+            if hasattr(block, 'last_activations') and block.last_activations is not None:
+                snapshot[(i, 'last_activations')] = block.last_activations.detach().clone()
+        return snapshot
 
+    def _restore_block_snapshots(self, snapshot):
+        """将快照恢复回 Block，供 CKA 函数读取"""
+        for (i, attr), val in snapshot.items():
+            setattr(self.net.blocks[i], attr, val)
     @torch.no_grad()
     def generate(self, labels):
         device = labels.device
@@ -77,14 +90,23 @@ class Denoiser(nn.Module):
             stepper = self._heun_step
         else:
             raise NotImplementedError
-
+        # --- 插入开始 ---
+        self.step_snapshots = {}
+        mid_step = (self.steps - 1) // 2
+        # --- 插入结束 ---
         # ode
         for i in range(self.steps - 1):
             t = timesteps[i]
             t_next = timesteps[i + 1]
             z = stepper(z, t, t_next, labels)
+            # --- [同步逻辑] 在特定步数抓取快照 ---
+            if i == 0:
+                self.step_snapshots['first'] = self._get_block_snapshots()
+            if i == mid_step:
+                self.step_snapshots['middle'] = self._get_block_snapshots()
         # last step euler
         z = self._euler_step(z, timesteps[-2], timesteps[-1], labels)
+        self.step_snapshots['last'] = self._get_block_snapshots()
         return z
 
     @torch.no_grad()
