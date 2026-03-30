@@ -158,59 +158,85 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
         cka_concat_np = cka_concat_gpu.cpu().numpy()
 
         # =====================================================================
-        # 3. 绘图与上传 (高分辨率、4位小数、自适应字体)
+        # 3. 绘图与上传 (针对 40层 深层网络 + 4位小数 极度优化)
         # =====================================================================
         log_dict = {}
         
         # --- 视角 1：层间宏观对比 ---
-        fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(24, 11)) 
-        sns.heatmap(cka_merged_np, cmap="magma", ax=ax1, vmin=0, vmax=1, annot=True, fmt=".4f", 
-                    annot_kws={"size": 9}, square=True, cbar_kws={"shrink": 0.8})
-        ax1.set_title("Inter-layer Similarity: Merged Macro Streams", fontsize=16)
+        # 40x40 的矩阵需要极大的画布才能容纳 4位小数，宽高比调整为 28x14
+        fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(32, 14)) 
+        
+        # 统一的热力图参数配置
+        heatmap_kws = {
+            "vmin": 0, "vmax": 1, 
+            "annot": True, "fmt": ".4f", 
+            # 核心：字号必须极小，使用 5 或 4
+            "annot_kws": {"size": 5, "weight": "normal"}, 
+            "square": True, 
+            "cbar_kws": {"shrink": 0.8}
+        }
+        
+        sns.heatmap(cka_merged_np, cmap="magma", ax=ax1, **heatmap_kws)
+        ax1.set_title("Inter-layer Similarity: Merged Macro Streams", fontsize=18)
 
-        sns.heatmap(cka_concat_np, cmap="viridis", ax=ax2, vmin=0, vmax=1, annot=True, fmt=".4f", 
-                    annot_kws={"size": 9}, square=True, cbar_kws={"shrink": 0.8})
-        ax2.set_title("Inter-layer Similarity: Concatenated Macro Streams", fontsize=16)
+        sns.heatmap(cka_concat_np, cmap="viridis", ax=ax2, **heatmap_kws)
+        ax2.set_title("Inter-layer Similarity: Concatenated Macro Streams", fontsize=18)
         
-        fig_inter.suptitle(f"CKA Macro Analysis - {step_tag} Step - Epoch {epoch}", fontsize=22, y=0.98)
+        # 优化坐标轴刻度字体，防止层数序号(0-39)挤在一起
+        for ax in [ax1, ax2]:
+            ax.set_xticks(ax.get_xticks())
+            ax.set_yticks(ax.get_yticks())
+            ax.set_xticklabels(ax.get_xticklabels(), rotation=45, ha='right', fontsize=8)
+            ax.set_yticklabels(ax.get_yticklabels(), rotation=0, fontsize=8)
         
+        fig_inter.suptitle(f"CKA Macro Analysis - {step_tag} Step - Epoch {epoch}", fontsize=24, y=0.96)
+        
+        # 必须使用高 DPI 保存，否则大画布会糊掉
         buf_inter = io.BytesIO()
-        fig_inter.savefig(buf_inter, format='png', bbox_inches='tight', dpi=150)
+        fig_inter.savefig(buf_inter, format='png', bbox_inches='tight', dpi=200)
         buf_inter.seek(0)
         log_dict[f"{folder_prefix}/{step_tag}_step/Inter_Layer_Comparison"] = wandb.Image(Image.open(buf_inter))
 
         # --- 视角 2：宏观流内解耦 (S x S) ---
         if macro_intra_mats:
-            cols = 4
+            # 40 个子图，建议排版为 5 列 x 8 行，充分利用空间
+            cols = 5
             rows = (num_layers + cols - 1) // cols
-            fig_macro, axes = plt.subplots(rows, cols, figsize=(6*cols, 5*rows))
+            fig_macro, axes = plt.subplots(rows, cols, figsize=(7*cols, 6*rows))
             axes = axes.flatten()
             for k in range(num_layers):
-                sns.heatmap(macro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 10}, 
+                # 这里的矩阵一般是 4x4 或类似小尺寸，所以字号可以大一点 (9)
+                sns.heatmap(macro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 9}, 
                             cmap="coolwarm", ax=axes[k], vmin=0, vmax=1, square=True, cbar=False)
-                axes[k].set_title(f"Layer {k} Macro-Stream Similarity", fontsize=12)
+                axes[k].set_title(f"Layer {k} Macro-Stream Sim", fontsize=14)
             for k in range(num_layers, len(axes)): axes[k].axis('off')
-            fig_macro.suptitle(f"Macro-Stream Decoupling Analysis (S={n_streams})", fontsize=22, y=0.98)
-            plt.tight_layout(rect=[0, 0.03, 1, 0.95])
-            buf_macro = io.BytesIO(); fig_macro.savefig(buf_macro, format='png', dpi=120); buf_macro.seek(0)
+            fig_macro.suptitle(f"Macro-Stream Decoupling Analysis (S={n_streams})", fontsize=24, y=0.98)
+            plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+            
+            buf_macro = io.BytesIO()
+            fig_macro.savefig(buf_macro, format='png', dpi=150)
+            buf_macro.seek(0)
             log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_MACRO"] = wandb.Image(Image.open(buf_macro))
 
         # --- 视角 3：微观切片内解耦 (SF x SF) ---
         if micro_intra_mats:
-            cols = 4
+            cols = 5
             rows = (num_layers + cols - 1) // cols
-            # SF=16 时矩阵较大，增大画布
-            fig_micro, axes = plt.subplots(rows, cols, figsize=(8*cols, 7*rows))
+            # SF 矩阵通常更大 (例如 16x16)，所以子图画布需要更大
+            fig_micro, axes = plt.subplots(rows, cols, figsize=(9*cols, 8*rows))
             axes = axes.flatten()
             for k in range(num_layers):
-                # 即使是 16x16，也强制写上数字，但缩小字体
-                sns.heatmap(micro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 6}, 
+                # 16x16 的格子，4位小数，字号设为 5 或 6
+                sns.heatmap(micro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 5}, 
                             cmap="YlGnBu", ax=axes[k], vmin=0, vmax=1, square=True, cbar=False)
-                axes[k].set_title(f"Layer {k} Micro-Fraction Similarity", fontsize=12)
+                axes[k].set_title(f"Layer {k} Micro-Fraction Sim", fontsize=14)
             for k in range(num_layers, len(axes)): axes[k].axis('off')
-            fig_micro.suptitle(f"Micro-Fractional Decoupling Analysis (SF={micro_count})", fontsize=22, y=0.98)
-            plt.tight_layout(rect=[0, 0.03, 1, 0.95])
-            buf_micro = io.BytesIO(); fig_micro.savefig(buf_micro, format='png', dpi=150); buf_micro.seek(0)
+            fig_micro.suptitle(f"Micro-Fractional Decoupling Analysis (SF={micro_count})", fontsize=24, y=0.98)
+            plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+            
+            buf_micro = io.BytesIO()
+            fig_micro.savefig(buf_micro, format='png', dpi=200) # 这里也需要高 DPI
+            buf_micro.seek(0)
             log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_MICRO"] = wandb.Image(Image.open(buf_micro))
 
         # 统一上传并清理
