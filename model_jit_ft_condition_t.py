@@ -361,7 +361,7 @@ class ManifoldConstrainedHyperConnections(Module):
         normed = self.norm(residuals)
         dtype = residuals.dtype
         normed = normed.float()
-        
+
         # ========================================
         # === [Alpha 混合方案] ===
         # ========================================
@@ -380,12 +380,18 @@ class ManifoldConstrainedHyperConnections(Module):
         if self.use_hybrid_alpha and exists(self.alpha_modulation) and exists(condition):
             global_alpha_raw = self.alpha_modulation(condition)
             global_alpha_raw = rearrange(global_alpha_raw, 'b (s t) -> b s t', s = num_residual_streams_fracs, t = num_input_views_fracs + num_residual_streams_fracs)
-            global_alpha_raw = rearrange(global_alpha_raw, 'b s t -> b 1 1 s t')
+            
+            # 【关键修改】：确保 Batch 维度对齐到第 2 位 (索引 1)，第一位留给 Proposal
+            global_alpha_raw = rearrange(global_alpha_raw, 'b s t -> 1 b 1 s t') 
         else:
             global_alpha_raw = None
         
         # 3. 融合
         if self.use_hybrid_alpha and exists(global_alpha_raw):
+            # Debug 日志 (仅在出错时或第一次运行时查看)
+            # if local_alpha.shape[1] != global_alpha_raw.shape[1]:
+            #    print(f"DEBUG: local_alpha {local_alpha.shape}, global {global_alpha_raw.shape}")
+            
             alpha = global_alpha_raw + self.hybrid_alpha_weight * local_alpha
         else:
             alpha = local_alpha
@@ -432,17 +438,16 @@ class ManifoldConstrainedHyperConnections(Module):
             
             # 2. 全局 Beta (JiT 风格)
             if self.use_hybrid_beta and exists(self.beta_modulation) and exists(condition):
-                # condition: [B, D] → global_beta_raw: [B, S*F*F]
                 global_beta_raw = self.beta_modulation(condition)
-                # 重塑为 [B, S, F, F]
-                global_beta_raw = rearrange(global_beta_raw, 'b (s f1 f2) -> b s f1 f2', s = streams, f1 = fracs, f2 = fracs)
-                # 扩展维度以匹配 local_beta: [B, 1, 1, S, F, F]
-                global_beta_raw = rearrange(global_beta_raw, 'b s f1 f2 -> b 1 1 s f1 f2')
+                # 【关键修改】：确保维度对齐到 [B, 1, S, F, F] 以便与 [B, L, S, F, F] 相加
+                global_beta_raw = rearrange(global_beta_raw, 'b (s f1 f2) -> b 1 s f1 f2', s = streams, f1 = fracs, f2 = fracs)
             else:
                 global_beta_raw = None
             
-            # 3. 融合：全局主导 + 局部微调
+            # 3. 融合
             if self.use_hybrid_beta and exists(global_beta_raw):
+                # if local_beta.shape[0] != global_beta_raw.shape[0]:
+                #    print(f"DEBUG: local_beta {local_beta.shape}, global {global_beta_raw.shape}")
                 beta = global_beta_raw + self.hybrid_beta_weight * local_beta
             else:
                 beta = local_beta
@@ -471,7 +476,7 @@ class ManifoldConstrainedHyperConnections(Module):
             branch_input, residuals = mix_h[..., 0, :, :], mix_h[..., 1:, :, :]
         else:
             branch_input, residuals = mix_h[..., :self.num_input_views, :, :], mix_h[..., self.num_input_views:, :, :]
-        branch_input = rearrange(branch_input, 'b ... v f d -> v b ... f d')
+            branch_input = rearrange(branch_input, 'b ... v f d -> v b ... f d')
         branch_input = self.merge_fracs(branch_input)
         residuals = rearrange(residuals, 'b ... s f d -> b ... s (f d)')
         branch_input, residuals = tuple(t.to(dtype) for t in (branch_input, residuals))

@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from model_jit_finetune import JiT_models
+from model_jit_ft_condition_t import JiT_models
 import copy
 
 class Denoiser(nn.Module):
