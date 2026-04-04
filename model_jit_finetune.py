@@ -99,12 +99,18 @@ def get_expand_reduce_stream_functions(
 
     if add_stream_embed or add_attn_pool_reduce_stream:
         assert exists(dim), '`dim` must be passed into get_init_and_expand_reduce_stream_functions for returning an expansion function with stream embeddings added'
-
+    # --- expand_fn使用StreamEmbed ---
+    # 功能：不仅复制流，还给每一条流贴上一个独特的“标签”。
+    # 原理：初始化一个 [S, D] 的可学习参数。输入 x [B, L, D] 先被复制成 [B, L, S, D]，
+    #      然后加上这个参数。这样 1 号流和 2 号流在进入 Block 之前，数值上就不再完全相同了。
     if add_stream_embed:
         expand_fn = StreamEmbed(num_streams, dim, expand_to_streams = True)
     else:
         expand_fn = Reduce('... d -> ... s d', 'repeat', s = num_streams)
-
+    # ---reduce_fn使用注意力  ---
+    # 功能：不再是盲目地把所有流加起来，而是通过注意力机制决定谁更重要。
+    # 原理：利用一个线性层对 S 条流计算注意力权重，
+    #      然后根据权重进行加权平均，将 [B, L, S, D] 压缩回 [B, L, D]。
     if add_attn_pool_reduce_stream:
         reduce_fn = AttentionPoolReduceStream(dim)
     else:
@@ -442,7 +448,7 @@ class ManifoldConstrainedHyperConnections(Module):
         num_input_views_fracs = self.num_input_views_fracs
         num_residual_streams_fracs = self.num_residual_streams_fracs
 
-        residuals = self.residual_transform(residuals)
+        residuals = self.residual_transform(residuals) # *要点*这里的residual_transform是一个恒等映射nn.Identity()
 
         # width connection
 
@@ -450,6 +456,7 @@ class ManifoldConstrainedHyperConnections(Module):
 
         residuals = self.split_fracs(residuals)
         # ========================================
+        # *要点*快照保存
         if not self.training:
             with torch.no_grad():
                 # 记录原始残差流：形状为 [Batch, Seq, Streams, Dim]
@@ -460,14 +467,15 @@ class ManifoldConstrainedHyperConnections(Module):
         normed = self.norm(residuals) 
 
         # alpha for weighted sum of residuals going into branch
-
+        #*要点*精度转换
         dtype = residuals.dtype
 
         normed = normed.float()
-
+        #*要点*动态权重的计算和维度展平，H_pre 和 H_res 共用一个动态权重矩阵，这里把Hpre和Hpost一起算出来了
         wc_weight = einsum(normed, self.dynamic_alpha_fn.float(), '... d, p d mix -> p ... mix')
         wc_weight = rearrange(wc_weight, '... s1 f2 mix -> ... (s1 f2) mix')
-
+        #*要点*Hpre和Hres的缩放因子计算，pre_branch_scale：控制去往 Attention 分支的动态权重强度。
+        #                              residual_scale：控制流转给残差直通路径（Hres）的动态权重强度。
         pre_branch_scale = repeat(self.pre_branch_scale.float(), '1 -> s', s = self.num_fracs)
         residual_scale = repeat(self.residual_scale.float(), '1 -> s', s = self.num_fracs * streams)
         alpha_scale = cat((pre_branch_scale, residual_scale))
@@ -475,17 +483,17 @@ class ManifoldConstrainedHyperConnections(Module):
         alpha_scale = repeat(alpha_scale, 'n -> (v n)', v = self.num_input_views)
 
         dynamic_alpha = wc_weight * alpha_scale
-
+        #*要点*Hpre和Hpost等于静态加动态
         alpha = dynamic_alpha + self.static_alpha.float()
 
         # the alpha is now split and "manifold constrained" with sinkhorn and sigmoid
-
+        #*要点*分离出 H_pre 和 H_res 的权重矩阵，分别进行 Sigmoid 和 Sinkhorn 约束
         alpha_pre, alpha_residual = alpha[..., :num_input_views_fracs], alpha[..., num_input_views_fracs:]
 
         alpha_pre = alpha_pre.sigmoid()
 
         # =====================================================================
-        # [核心修改]：拦截 H_res，如果是固定模式，则丢弃网络输出，强制替换为单位阵
+        # *要点*：拦截 H_res，如果是固定模式，则丢弃网络输出，强制替换为单位阵
         # =====================================================================
         if getattr(self, 'fix_hres_identity', False):
             # 1. 生成一个纯净的、没有梯度的单位矩阵 I
@@ -499,7 +507,7 @@ class ManifoldConstrainedHyperConnections(Module):
             alpha_residual = self.residual_mix_constraint_fn(alpha_residual)
 
         # =====================================================================
-        # === [核心修复：兼容任意 num_fracs 的快照保存逻辑] ===
+        # *要点*快照保存逻辑，保存三个矩阵
         # =====================================================================
         with torch.no_grad():
             # 兼容性部分：始终抓取最终值，用于 Rank 监控
@@ -520,6 +528,7 @@ class ManifoldConstrainedHyperConnections(Module):
                 # 取 [0, 0, 0] 后得到 [S*F, Mix_Fracs]，完美兼容后续作图
                 self.last_dynamic_alpha_adj = dynamic_alpha.detach().clone()[0, 0, 0]
         # =====================================================================
+        #*要点*这里又把Hpre和Hpost合起来了
         alpha = cat((alpha_pre, alpha_residual), dim = -1)
 
         if self.has_dynamic_alpha_proposals:
@@ -534,14 +543,15 @@ class ManifoldConstrainedHyperConnections(Module):
         beta = None
 
         if self.add_branch_out_to_residual:
+            #*要点*计算Hpost动态部分
             dc_weight = normed @ self.dynamic_beta_fn.float()
-            # 注意：这里的 dynamic_beta 已经是乘过 scale 的真实偏移量了
+            # Hpost乘 缩放后加上静态部分，得到最终的 H_post 权重矩阵
             dynamic_beta = dc_weight * self.h_post_scale.float() 
             beta = dynamic_beta + self.static_beta.float()
+            #*要点*让每一条流从 Attention 模块中拿回信息的比例，可以在 0 到 2 倍 之间自由调节
             beta = beta.sigmoid() * 2
 
-            # 找到 width_connection 函数末尾保存快照的地方
-            # === [核心修复：Beta 抓取逻辑] ===
+            # 快照抓取逻辑
             with torch.no_grad():
                 # beta 形状为 [B, L, S, F, F]
                 # 展平为 [S*F, F]，严谨地代表从“分支 Fractions”到“各流 Fractions”的映射
@@ -557,9 +567,9 @@ class ManifoldConstrainedHyperConnections(Module):
                     # 动态 Beta: [B, L, S, F, F] -> [S*F, F]
                     d_beta = dynamic_beta.detach().clone()[0, 0]
                     self.last_dynamic_beta_adj = rearrange(d_beta, 's f1 f2 -> (s f2) f1')
-
+        #做混合，生成送入 Attention 分支的输入，以及送回残差流的残差部分也就是x*Hpre和x*Hres
         mix_h = einsum(alpha, residuals.float(), '... s f tf, ... s f d -> ... tf d')
-
+        #重排维度，准备分割开送入attention的经过Hres输出的
         mix_h = rearrange(mix_h, '... (t f) d -> ... t f d', f = fracs)
 
         if self.num_input_views == 1:
@@ -591,13 +601,13 @@ class ManifoldConstrainedHyperConnections(Module):
         assert self.add_branch_out_to_residual
 
         # maybe split fractions
-
+        #branch_output是attention的输出
         branch_output = self.split_fracs(branch_output)
 
         # 'depth' connection
 
         dtype = residuals.dtype
-
+        #attention的输出乘上Hpost
         output = einsum(branch_output.float(), beta.float(), 'b ... f1 d, b ... s f1 f2 -> b ... s f2 d')
 
         # merge merge back fractions
@@ -605,7 +615,7 @@ class ManifoldConstrainedHyperConnections(Module):
         output = self.merge_fracs(output)
 
         # channel first
-
+        #把经过Hpost加权的分支输出送回残差流，和残差流做加法
         residuals = self.depth_residual_fn(output.to(dtype), residuals)
 
         return self.dropout(residuals)
@@ -915,17 +925,10 @@ class JiTBlock(nn.Module):
 
     @torch.compile
     def forward(self, x,  c, feat_rope=None):
-        # x 的形状是 [(B*S), L, D]，因为我们在 JiT 外部做了 expand
-        
-        # 这里的 c 是 [B, D]，我们需要 repeat 它以匹配 [(B*S), D]
-        # 因为 adaLN 是作用在 mHC 聚合后的 branch_input 上的（那个是 [B, L, D]）
-        # 所以这里的 c 不需要扩展，直接用！
+
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
-        
+        # c 是时间嵌入 t_emb和类别嵌入 y_emb的相加结果。
         # --- Attention Block ---
-        # mHC Width Connection: 
-        # 输入 x: [(B*S), L, D]
-        # 输出 attn_in: [B, L, D] (聚合后), x_res: [(B*S), L, D] (H_res处理后), kwargs (beta)
         attn_in, x_res, kwargs_attn = self.mhc_attn.width_connection(x)
         
         # Standard Block Logic on aggregated stream
@@ -1134,13 +1137,23 @@ class JiT(nn.Module):
         x = self.x_embedder(x)
         x += self.pos_embed # [B, L, D]
 
-        # === 核心修改：扩展流 ===
-        # [B, L, D] -> [(B*S), L, D]
-        # mHCv2 的 expand_fn 内部使用了 rearrange(..., '(b s) ...')，所以它会堆叠 batch
+        # === *要点* 扩展流 ===
+        '''
+        在finetune模式下，
+        expand_fn 的设计非常简单：
+        它只是将输入 x 重复 self.num_streams 次，并且除以 self.num_streams 来保持数值稳定。
+        这里除以 self.num_streams 是因为 reduce_fn 是一个求和操作，如果不除以流数，求和后的值会放大 self.num_streams 倍，导致数值不稳定。
+        reduce_fn 则是一个简单的求和操作，将多个流的表示聚合回一个表示，保持与原始 JiT 输出相同的形状。
+        这里mhcv2的get_expand_reduce_stream_functions在这里和我的实现有所不同
+        我的做法class FinetuneExpand(nn.Module):
+        mhcv2的做法def get_expand_reduce_stream_functions(
+        这里我选择sum而不是mean的原因是：1：更符合 mHC 能量守恒理论 2：Sum 操作在反向传播时，梯度是 1，Mean 操作在反向传播时，梯度是1/n
+        '''
         x = self.expand_fn(x) 
 
         for i, block in enumerate(self.blocks):
             # 1. In-context 拼接逻辑 (保持不变，在计算 Block 之前处理)
+            # === *要点* In-context拼接 序列中间插入上下文信息===
             if self.in_context_len > 0 and i == self.in_context_start:
                 in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
                 in_context_tokens += self.in_context_posemb

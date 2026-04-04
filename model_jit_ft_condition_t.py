@@ -197,9 +197,9 @@ class ManifoldConstrainedHyperConnections(Module):
         fix_hres_identity = False,
         # === [新增] 混合方案参数 (Alpha & Beta) ===
         use_hybrid_alpha = True,
-        hybrid_alpha_weight = 0.1,
+        hybrid_alpha_weight = 0.01,
         use_hybrid_beta = True,          # [新增] 是否使用 Beta 混合方案
-        hybrid_beta_weight = 0.1,        # [新增] 局部 beta 的权重
+        hybrid_beta_weight = 0.01,        # [新增] 局部 beta 的权重
         condition_dim = None,
     ):
         super().__init__()
@@ -375,7 +375,7 @@ class ManifoldConstrainedHyperConnections(Module):
         alpha_scale = repeat(alpha_scale, 'n -> (v n)', v = self.num_input_views)
         dynamic_alpha = wc_weight * alpha_scale
         local_alpha = dynamic_alpha + self.static_alpha.float()
-        
+        #*要点*这里local_alpha就是之前代码的alpha
         # 2. 全局 Alpha (JiT 风格)
         if self.use_hybrid_alpha and exists(self.alpha_modulation) and exists(condition):
             global_alpha_raw = self.alpha_modulation(condition)
@@ -391,8 +391,9 @@ class ManifoldConstrainedHyperConnections(Module):
             # Debug 日志 (仅在出错时或第一次运行时查看)
             # if local_alpha.shape[1] != global_alpha_raw.shape[1]:
             #    print(f"DEBUG: local_alpha {local_alpha.shape}, global {global_alpha_raw.shape}")
-            
-            alpha = global_alpha_raw + self.hybrid_alpha_weight * local_alpha
+            #*要点*融合局部（local_alpha）和全局 Alpha（global_alpha_raw），生成最终的 Alpha 权重矩阵
+            #*要点*这里的全局 Alpha是通过condition输入到一个 MLP 里算出来的，这个condition在class JIT 中定义和赋值，一次扩散步一个condition，这是融合了时间和类别标签的信息
+            alpha = self.hybrid_alpha_weight * global_alpha_raw + local_alpha
         else:
             alpha = local_alpha
         
@@ -448,7 +449,7 @@ class ManifoldConstrainedHyperConnections(Module):
             if self.use_hybrid_beta and exists(global_beta_raw):
                 # if local_beta.shape[0] != global_beta_raw.shape[0]:
                 #    print(f"DEBUG: local_beta {local_beta.shape}, global {global_beta_raw.shape}")
-                beta = global_beta_raw + self.hybrid_beta_weight * local_beta
+                beta = self.hybrid_beta_weight * global_beta_raw + local_beta
             else:
                 beta = local_beta
             

@@ -161,6 +161,10 @@ def get_args_parser():
                         help='Only train static mHC parameters (static_alpha/beta).')
     parser.add_argument('--train_dynamic_only', action='store_true',
                         help='Only train dynamic mHC parameters (dynamic_alpha_fn/beta_fn and scales).')
+
+    parser.add_argument('--jit_use_muon', action='store_true', help='Use Muon for JiT backbone')
+    parser.add_argument('--jit_blr', type=float, default=None, help='Base learning rate for JiT (AdamW)')
+    parser.add_argument('--jit_muon_lr', type=float, default=0.02, help='Learning rate for JiT (Muon)')
     return parser
 
 class ZipDataset(Dataset):
@@ -272,8 +276,16 @@ def main(args):
     model.to(device)
 
     eff_batch_size = args.batch_size * misc.get_world_size()
-    if args.lr is None:  # only base_lr (blr) is specified
+    if args.lr is None:
         args.lr = args.blr * eff_batch_size / 256
+        
+    # 新增：计算 JiT 的绝对学习率
+    args.jit_lr = None
+    if args.jit_blr is not None:
+        args.jit_lr = args.jit_blr * eff_batch_size / 256
+    elif (not args.finetune) or args.full_finetune:
+        # 如果是全量训练且没指定 jit_blr，默认跟随主 lr
+        args.jit_lr = args.lr
 
     print("Base lr: {:.2e}".format(args.lr * 256 / eff_batch_size))
     print("Actual lr: {:.2e}".format(args.lr))
@@ -477,93 +489,113 @@ def main(args):
     if wandb.run is not None:
         wandb.config.update({"n_params_millions": n_params / 1e6, "finetune_mode": finetune_freeze}, allow_val_change=True)
 
-    # Step 3: 创建优化器 (根据截图建议优化的“极致精确版”)
-    if args.use_muon:
-        try:
-            from muon import Muon
-        except Exception:
-            Muon = None
+# =================================================================
+    # Step 3: 深度解耦优化器构建 (JiT 骨干 vs mHC 插件)
+    # =================================================================
+    from muon import Muon
 
-        if Muon is not None:
-            muon_params = []
-            adamw_decay_params = []
-            adamw_no_decay_params = []
-            
-            for name, param in model_without_ddp.named_parameters():
-                if not param.requires_grad:
-                    continue
-                
-                # --- [全新判定逻辑：以数学维度为准，仅排除已知例外] ---
-                
-                # 1. 判定是否为“数学意义上的矩阵”
-                is_matrix = param.ndim >= 2
-                
-                # 2. 判定是否为“虽然是矩阵，但本质是控制 Logits 的参数”
-                # 截图建议：明确排除 static_alpha 和 static_beta，因为它们进 Sigmoid/Sinkhorn，不适合正交化
-                is_mhc_logit_gate = ('static_alpha' in name or 'static_beta' in name)
-                
-                # 3. 判定是否为 Norm 层 (Norm 的 weight 即使 ndim=1 也不该衰减，如果是 2D 也不该进 Muon)
-                is_norm = 'norm' in name
-                
-                # --- 最终分流 ---
-                if is_matrix and not is_mhc_logit_gate and not is_norm:
-                    # 真正需要 Muon 正交化优化的对象：
-                    # - mHC 的动态投影矩阵 (dynamic_alpha_fn, dynamic_beta_fn)
-                    # - 全参数模式下的所有 Linear/Conv 权重 (proj, qkv, w12, w3)
-                    muon_params.append(param)
-                else:
-                    # 其余参数归属 AdamW。进一步判断是否需要权重衰减 (Weight Decay)
-                    # 不衰减：Bias, Norm权重, Scale缩放, 以及静态路由 Logits
-                    is_no_decay = any(k in name for k in ['bias', 'norm', '_scale', 'static_alpha', 'static_beta'])
-                    
-                    if is_no_decay:
-                        adamw_no_decay_params.append(param)
-                    else:
-                        adamw_decay_params.append(param)
+    # 定义 6 个参数池，用于详尽统计
+    # 格式: (列表, 优化器名称, 是否Muon, 是否Decay, 学习率)
+    pools = {
+        'mHC_Muon':       {'params': [], 'opt': 'Muon_mHC',  'muon': True,  'decay': False, 'lr': args.muon_lr},
+        'mHC_AdamW_Dec':  {'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': True,  'lr': args.lr},
+        'mHC_AdamW_NoDec':{'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': False, 'lr': args.lr},
+        
+        'JiT_Muon':       {'params': [], 'opt': 'Muon_JiT',  'muon': True,  'decay': False, 'lr': args.jit_muon_lr},
+        'JiT_AdamW_Dec':  {'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': True,  'lr': args.jit_lr},
+        'JiT_AdamW_NoDec':{'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': False, 'lr': args.jit_lr},
+    }
 
-            # 打印与确认
-            if global_rank == 0:
-                print("\n" + "💎"*30)
-                print(f"[ULTIMATE OPT CONFIG] Parameters successfully partitioned:")
-                print(f" > Muon (Orthogonal Matrices): {len(muon_params)} params")
-                print(f" > AdamW (Standard Decay):     {len(adamw_decay_params)} params")
-                print(f" > AdamW (No Decay / Logits):  {len(adamw_no_decay_params)} params")
-                print("💎"*30 + "\n")
-            
-            # 构造优化器列表
-            optimizers = []
-            
-            # 1. 创建 AdamW (处理低维及静态控制)
-            adamw_groups = [
-                {'params': adamw_decay_params, 'weight_decay': args.weight_decay},
-                {'params': adamw_no_decay_params, 'weight_decay': 0.0}
-            ]
-            adamw_optimizer = torch.optim.AdamW(adamw_groups, lr=args.lr, betas=(0.9, 0.95))
-            optimizers.append(adamw_optimizer)
-            
-            # 2. 创建 Muon (处理真正的投影矩阵)
-            # 安全检查：如果只练静态参数，muon_params 为空，此时不创建 Muon 以防报错
-            if len(muon_params) > 0:
-                muon_optimizer = Muon(muon_params, lr=args.muon_lr, momentum=args.muon_momentum)
-                optimizers.insert(0, muon_optimizer) # 保持 Muon 在前，方便 lr_scheduler 访问
-                print(f"✓ Muon Optimizer initialized with {len(muon_params)} parameters.")
+    if global_rank == 0:
+        print("\n" + "="*100)
+        print(f"{'PARAMETER NAME':<60} | {'POOL':<15} | {'LR':<10} | {'SIZE'}")
+        print("-" * 100)
+
+    for name, param in model_without_ddp.named_parameters():
+        if not param.requires_grad:
+            continue
+        
+        # --- 判定出身 (mHC vs JiT) ---
+        is_mhc = ('.mhc_attn.' in name or '.mhc_mlp.' in name)
+        
+        # --- 判定 Muon 资格 (必须是矩阵且排除特定层) ---
+        # 1. 排除路由 Logits (static_alpha/beta)，它们进入 Sigmoid/Sinkhorn，不能正交化
+        # 2. 排除所有 Norm 层和 1D 参数 (Bias/Scale)
+        # 3. 排除 Embedding Table (y_embedder)
+        is_matrix = param.ndim >= 2
+        is_logit_or_gate = any(k in name for k in ['static_alpha', 'static_beta'])
+        is_norm = 'norm' in name
+        is_emb = 'embedding_table' in name
+        
+        can_muon = is_matrix and not is_logit_or_gate and not is_norm and not is_emb
+
+        # --- 判定权重衰减 (Weight Decay) ---
+        # 排除 Bias、Norm、缩放因子、以及路由 Logits
+        no_decay = any(k in name for k in ['bias', 'norm', '_scale', 'static_alpha', 'static_beta', 'pos_embed', 'posemb'])
+
+        # --- 执行分流 ---
+        if is_mhc:
+            if args.use_muon and can_muon:
+                pool_key = 'mHC_Muon'
+            elif no_decay:
+                pool_key = 'mHC_AdamW_NoDec'
             else:
-                print("! [NOTICE] No parameters for Muon. Training will proceed with AdamW only.")
-
-            optimizer = optimizers 
-            
-            if global_rank == 0:
-                print(f"✓ Optimizer interface unified as LIST. Count: {len(optimizer)}")
-            print("="*70 + "\n")
+                pool_key = 'mHC_AdamW_Dec'
         else:
-            # Fallback 逻辑
-            print("Muon not available, falling back to AdamW")
-            param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
-            optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
-    else:
-        # 纯 AdamW 模式
-        param_groups = misc.add_weight_decay(model_without_ddp, args.weight_decay)
-        optimizer = torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
+            # JiT 侧
+            if args.jit_use_muon and can_muon:
+                pool_key = 'JiT_Muon'
+            elif no_decay:
+                pool_key = 'JiT_NoDecay' # 修正：应指向 JiT_AdamW_NoDec
+                pool_key = 'JiT_AdamW_NoDec'
+            else:
+                pool_key = 'JiT_AdamW_Dec'
+
+        pools[pool_key]['params'].append(param)
+        
+        if global_rank == 0:
+            p_size = f"{param.numel()/1e6:.2f}M"
+            print(f"{name[4:64]:<60} | {pool_key:<15} | {pools[pool_key]['lr']:.2e} | {p_size}")
+
+    # --- 构造优化器实例 ---
+    optimizers = []
+
+    # 1. AdamW 综合实例 (处理所有非 Muon 参数)
+    adamw_groups = [
+        # mHC 组
+        {'params': pools['mHC_AdamW_Dec']['params'],   'lr': args.lr, 'weight_decay': args.weight_decay},
+        {'params': pools['mHC_AdamW_NoDec']['params'], 'lr': args.lr, 'weight_decay': 0.0},
+    ]
+    # 加入 JiT 组 (只有当 full_finetune 开启时这些列表才不为空)
+    if len(pools['JiT_AdamW_Dec']['params']) + len(pools['JiT_AdamW_NoDec']['params']) > 0:
+        adamw_groups.extend([
+            {'params': pools['JiT_AdamW_Dec']['params'],   'lr': args.jit_lr, 'weight_decay': args.weight_decay},
+            {'params': pools['JiT_AdamW_NoDec']['params'], 'lr': args.jit_lr, 'weight_decay': 0.0},
+        ])
+    
+    if any(len(g['params']) > 0 for g in adamw_groups):
+        optimizers.append(torch.optim.AdamW(adamw_groups, betas=(0.9, 0.95)))
+
+    # 2. Muon 实例 (mHC 专用)
+    if len(pools['mHC_Muon']['params']) > 0:
+        optimizers.append(Muon(pools['mHC_Muon']['params'], lr=args.muon_lr, momentum=args.muon_momentum))
+
+    # 3. Muon 实例 (JiT 专用)
+    if len(pools['JiT_Muon']['params']) > 0:
+        optimizers.append(Muon(pools['JiT_Muon']['params'], lr=args.jit_muon_lr, momentum=args.muon_momentum))
+
+    optimizer = optimizers
+
+    # --- 打印最终汇总报告 ---
+    if global_rank == 0:
+        print("-" * 100)
+        print(f"{'OPTIMIZER POOL':<20} | {'COUNT':<10} | {'TOTAL PARAMS':<15} | {'LEARNING RATE'}")
+        for k, v in pools.items():
+            count = len(v['params'])
+            total = sum(p.numel() for p in v['params']) / 1e6
+            if count > 0:
+                print(f"{k:<20} | {count:<10} | {total:>10.2f} M   | {v['lr']:.2e}")
+        print("="*100 + "\n")
     
     # ===============================================
     # Step 4: 加载状态 (Epoch 和 优化器) - 智能匹配版
