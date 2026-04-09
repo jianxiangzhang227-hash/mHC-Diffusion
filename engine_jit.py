@@ -169,14 +169,15 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
         metric_logger.update(lr=lr)
 
         loss_value_reduce = misc.all_reduce_mean(loss_value)
-        # --- 插入开始 ---
+        # --- [与 Finetune 对齐：WandB 日志] ---
         if wandb is not None and wandb.run is not None and data_iter_step % args.log_freq == 0:
             wandb.log({
-                'train/loss': loss_value_reduce,
-                'train/lr': lr,
-                'train/epoch': epoch
+                'train_loss': loss_value_reduce, # 移除斜杠，对齐 Finetune
+                'lr': lr,
+                'epoch': epoch,
+                'step': data_iter_step + epoch * len(data_loader) # 显式记录 global step
             })
-        # --- 插入结束 ---
+        # ------------------------------------
         if log_writer is not None:
             # Use epoch_1000x as the x-axis in TensorBoard to calibrate curves.
             epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
@@ -298,16 +299,14 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
         )
         fid = metrics_dict['frechet_inception_distance']
         inception_score = metrics_dict['inception_score_mean']
-        # --- 插入开始 ---
-        if wandb is not None and wandb.run is not None and misc.get_rank() == 0:
+        # --- [与 Finetune 对齐：WandB 指标上传] ---
+        if wandb is not None and wandb.run is not None and local_rank == 0:
+            postfix = "_cfg{}_res{}".format(model_without_ddp.cfg_scale, args.img_size)
             wandb.log({
-                'fid': fid,
-                'is': inception_score,
+                'fid{}'.format(postfix): fid,
+                'is{}'.format(postfix): inception_score,
                 'epoch': epoch,
-                # 记录前 16 张样例图 (此时 sampled_images 已经 denormalize 过了)
-                'eval/samples': [wandb.Image(sampled_images[idx]) for idx in range(min(16, sampled_images.size(0)))]
             })
-        # --- 插入结束 ---
         postfix = "_cfg{}_res{}".format(model_without_ddp.cfg_scale, args.img_size)
         log_writer.add_scalar('fid{}'.format(postfix), fid, epoch)
         log_writer.add_scalar('is{}'.format(postfix), inception_score, epoch)
