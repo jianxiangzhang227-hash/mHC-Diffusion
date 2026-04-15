@@ -22,6 +22,9 @@ import zipfile
 import io
 from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
 from torch.utils.data import Dataset # 你的代码片段里有这个
+import torch._inductor.config as inductor_config
+inductor_config.pattern_matcher = False
+# --------------------------------------------
 def get_args_parser():
     parser = argparse.ArgumentParser('JiT', add_help=False)
 
@@ -228,8 +231,8 @@ def main(args):
     
     # 配置 LoRA
     lora_config = LoraConfig(
-        r=16,               # LoRA 的秩，可以根据显存调整（如 8, 16, 32）
-        lora_alpha=32,      # 缩放系数，通常是 r 的 2 倍
+        r=128,               # LoRA 的秩，可以根据显存调整（如 8, 16, 32）
+        lora_alpha=256,      # 缩放系数，通常是 r 的 2 倍
         # 根据你的 model_jit.py，我们需要拦截 Attention 里的 qkv/proj 
         # 以及 SwiGLUFFN 里的 w12/w3
         target_modules=["qkv", "proj", "w12", "w3"], 

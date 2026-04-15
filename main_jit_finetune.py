@@ -23,7 +23,8 @@ import io
 from PIL import Image  # 必须添加这个，否则 ZipDataset 里的 Image.open 会报错
 from torch.utils.data import Dataset # 你的代码片段里有这个
 from muon import Muon
-
+# 增加这一行
+from peft import LoraConfig, get_peft_model
 # 添加wandb支持
 try:
     import wandb
@@ -31,7 +32,9 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
     print("Warning: wandb not available. Install with: pip install wandb")
-
+# --- 核心修复：防止编译优化器对 LoRA 缩放标量报错 ---
+import torch._inductor.config as inductor_config
+inductor_config.pattern_matcher = False
 def get_args_parser():
     parser = argparse.ArgumentParser('JiT', add_help=False)
 
@@ -165,6 +168,10 @@ def get_args_parser():
     parser.add_argument('--jit_use_muon', action='store_true', help='Use Muon for JiT backbone')
     parser.add_argument('--jit_blr', type=float, default=None, help='Base learning rate for JiT (AdamW)')
     parser.add_argument('--jit_muon_lr', type=float, default=0.02, help='Learning rate for JiT (Muon)')
+    # LoRA Specific
+    parser.add_argument('--use_lora', action='store_true', help='Use LoRA on top of mHC-JiT')
+    parser.add_argument('--lora_r', type=int, default=16, help='LoRA rank')
+    parser.add_argument('--lora_alpha', type=int, default=32, help='LoRA alpha')
     return parser
 
 class ZipDataset(Dataset):
@@ -268,6 +275,8 @@ def main(args):
     torch._dynamo.config.optimize_ddp = False
 
     # Create denoiser
+    # 1. 创建原始 mHC 模型
+# Create denoiser
     model = Denoiser(args)
     model.net.use_checkpoint = args.use_checkpoint
     print(f"\n[DEBUG CHECK] Model Finetune Mode: {model.net.finetune_mode}")
@@ -295,8 +304,9 @@ def main(args):
     # 【关键顺序修复】
     # 1. 先创建 DDP 包装
     # 2. 然后加载checkpoint（如果需要）
-    # 3. 然后冻结参数（finetune模式）
-    # 4. 最后创建优化器
+    # 3. 然后注入 LoRA（如果需要）—— 必须在加载权重之后
+    # 4. 然后冻结参数（finetune模式）
+    # 5. 最后创建优化器
     # ========================================
     
     # find_unused_parameters=True 必需: 微调时会冻结参数，导致某些参数没有梯度
@@ -354,6 +364,7 @@ def main(args):
             raise ValueError(f"Finetune path missing: {args.pretrained_path}")
             
         checkpoint = torch.load(args.pretrained_path, map_location='cpu')
+        # 【关键】优先用 model_ema1（质量更好的 EMA 权重），和 main_jit_finetune 完全一致
         raw_state_dict = checkpoint.get('model_ema1', checkpoint.get('model', None))
 
         # 自动前缀处理
@@ -392,6 +403,30 @@ def main(args):
         print("!"*70 + "\n")
         finetune_freeze = True
 
+    # ===============================================
+    # Step 1.5: 注入 LoRA（在权重加载之后、冻结之前）
+    # base_layer.weight 直接继承已加载的预训练值，无需任何额外映射
+    # ===============================================
+    if getattr(args, 'use_lora', False):
+        from peft import LoraConfig, get_peft_model
+        print(f"\nInjecting LoRA with rank={args.lora_r}, alpha={args.lora_alpha}...")
+        lora_config = LoraConfig(
+            r=args.lora_r,
+            lora_alpha=args.lora_alpha,
+            target_modules=["qkv", "proj", "w12", "w3"],
+            lora_dropout=0.0,
+            bias="none",
+        )
+        model_without_ddp.net = get_peft_model(model_without_ddp.net, lora_config)
+        if global_rank == 0:
+            model_without_ddp.net.print_trainable_parameters()
+
+        # LoRA 注入后参数列表变化，必须重新同步 EMA
+        # lora_A/lora_B 的 EMA 从当前初始值开始，与训练权重一致
+        model_without_ddp.ema_params1 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
+        model_without_ddp.ema_params2 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
+        print("✓ EMA re-synced after LoRA injection.\n")
+
 # Step 2: 冻结参数（微调模式）
     if finetune_freeze:
         # 获取模式开关
@@ -421,9 +456,12 @@ def main(args):
                 # 全参数模式：通通放开
                 param.requires_grad = True
             else:
-                # 判断是否属于 mHC 模块
-                if '.mhc_attn.' in name or '.mhc_mlp.' in name:
-                    # 定义静态与动态的参数特征名
+                is_mhc = ('.mhc_attn.' in name or '.mhc_mlp.' in name)
+                # LoRA 参数：lora_A/lora_B 始终可训练，和 mHC 使用相同学习率
+                is_lora = ('lora_A' in name or 'lora_B' in name)
+
+                if is_mhc:
+                    # 保持原有的 mHC 动态/静态细分逻辑，完全不变
                     is_static_name = ('static_alpha' in name or 'static_beta' in name or 'norm.weight' in name)
                     is_dynamic_name = ('dynamic_alpha_fn' in name or 'dynamic_beta_fn' in name or '_scale' in name)
                     
@@ -434,8 +472,10 @@ def main(args):
                     else:
                         # 默认模式：只要是 mHC 的就都训练
                         param.requires_grad = True
+                elif is_lora:
+                    param.requires_grad = True
                 else:
-                    # 骨干网络参数
+                    # 骨干网络参数（含 base_layer.weight）全部冻结
                     param.requires_grad = False
 
             # 统计数据
@@ -467,23 +507,14 @@ def main(args):
     print(f"Number of trainable parameters: {n_params/1e6:.6f}M (freeze enabled: {finetune_freeze})")
     if global_rank == 0:
         try:
-            # 获取第 0 个 block 的 mHC_attn 中的 static_alpha 参数
             sample_mhc_param = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
-            
-            # static_alpha 的形状是 [S_fracs, Mix_fracs]
-            # 根据代码，Mix_fracs = 输入视图数(通常1) + S_fracs
-            # 所以行数就是流数 S (假设 num_fracs = 1)
             num_streams_in_model = sample_mhc_param.shape[0]
-            
             print("\n" + "★"*50)
             print("[mHC ARCHITECTURE CHECK]")
             print(f"-> Target Number of Streams (n) = {num_streams_in_model}")
             print(f"-> Static Alpha Shape: {list(sample_mhc_param.shape)}")
-        
-            
         except Exception as e:
             print(f"\n[WARNING] Could not extract mHC streams info: {e}\n")
-
 
     # Log model info to wandb
     if wandb.run is not None:
@@ -501,6 +532,10 @@ def main(args):
         'mHC_AdamW_Dec':  {'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': True,  'lr': args.lr},
         'mHC_AdamW_NoDec':{'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': False, 'lr': args.lr},
         
+        # 新增 LoRA 专属池
+        'LoRA_AdamW_Dec':  {'params': [], 'opt': 'AdamW_LoRA', 'muon': False, 'decay': True,  'lr': args.lr},
+        'LoRA_AdamW_NoDec':{'params': [], 'opt': 'AdamW_LoRA', 'muon': False, 'decay': False, 'lr': args.lr},
+
         'JiT_Muon':       {'params': [], 'opt': 'Muon_JiT',  'muon': True,  'decay': False, 'lr': args.jit_muon_lr},
         'JiT_AdamW_Dec':  {'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': True,  'lr': args.jit_lr},
         'JiT_AdamW_NoDec':{'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': False, 'lr': args.jit_lr},
@@ -515,8 +550,11 @@ def main(args):
         if not param.requires_grad:
             continue
         
-        # --- 判定出身 (mHC vs JiT) ---
+        # --- 判定出身 (mHC vs LoRA vs JiT) ---
         is_mhc = ('.mhc_attn.' in name or '.mhc_mlp.' in name)
+        # LoRA 参数不进 Muon（Muon 假设梯度满秩，低秩矩阵不满足）
+        # 归入 mHC 侧 AdamW，使用相同学习率 args.lr
+        is_lora = ('lora_A' in name or 'lora_B' in name)
         
         # --- 判定 Muon 资格 (必须是矩阵且排除特定层) ---
         # 1. 排除路由 Logits (static_alpha/beta)，它们进入 Sigmoid/Sinkhorn，不能正交化
@@ -531,7 +569,8 @@ def main(args):
 
         # --- 判定权重衰减 (Weight Decay) ---
         # 排除 Bias、Norm、缩放因子、以及路由 Logits
-        no_decay = any(k in name for k in ['bias', 'norm', '_scale', 'static_alpha', 'static_beta', 'pos_embed', 'posemb'])
+        # lora_B 初始为零，额外排除 weight decay，避免阻碍其从零增长
+        no_decay = any(k in name for k in ['bias', 'norm', '_scale', 'static_alpha', 'static_beta', 'pos_embed', 'posemb', 'lora_B'])
 
         # --- 执行分流 ---
         if is_mhc:
@@ -541,6 +580,11 @@ def main(args):
                 pool_key = 'mHC_AdamW_NoDec'
             else:
                 pool_key = 'mHC_AdamW_Dec'
+        elif is_lora:
+            if no_decay:  # lora_B 走这里
+                pool_key = 'LoRA_AdamW_NoDec'
+            else:          # lora_A 走这里
+                pool_key = 'LoRA_AdamW_Dec'
         else:
             # JiT 侧
             if args.jit_use_muon and can_muon:
@@ -562,9 +606,11 @@ def main(args):
 
     # 1. AdamW 综合实例 (处理所有非 Muon 参数)
     adamw_groups = [
-        # mHC 组
         {'params': pools['mHC_AdamW_Dec']['params'],   'lr': args.lr, 'weight_decay': args.weight_decay},
         {'params': pools['mHC_AdamW_NoDec']['params'], 'lr': args.lr, 'weight_decay': 0.0},
+        # LoRA 和 mHC 共用同一个 AdamW 实例，学习率相同
+        {'params': pools['LoRA_AdamW_Dec']['params'],  'lr': args.lr, 'weight_decay': args.weight_decay},
+        {'params': pools['LoRA_AdamW_NoDec']['params'],'lr': args.lr, 'weight_decay': 0.0},
     ]
     # 加入 JiT 组 (只有当 full_finetune 开启时这些列表才不为空)
     if len(pools['JiT_AdamW_Dec']['params']) + len(pools['JiT_AdamW_NoDec']['params']) > 0:
@@ -626,7 +672,7 @@ def main(args):
                 local_group_count = len(local_opt.param_groups)
                 matched = False
                 
-                # 在 Checkpoint 的所有优化器状态中寻找“房间数”一致的
+                # 在 Checkpoint 的所有优化器状态中寻找"房间数"一致的
                 for state_idx, state_dict in enumerate(ckpt_optimizer_states):
                     ckpt_group_count = len(state_dict['param_groups'])
                     
