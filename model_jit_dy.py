@@ -8,6 +8,65 @@ import torch.nn as nn
 import math
 import torch.nn.functional as F
 from util.model_util import VisionRotaryEmbeddingFast, get_2d_sincos_pos_embed, RMSNorm
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from einops import rearrange
+
+class DyConnection(nn.Module):
+    def __init__(self, dim, add_branch_out_to_residual=True):
+        super().__init__()
+        # 1. 动态权重生成器 (与 finetune 完全一致)
+        # alpha 控制输入路由 (pre) 和 残差直通 (res)
+        # 输入 dim，输出 1(pre) + 1(res) = 2
+        self.dynamic_alpha_fn = nn.Parameter(torch.zeros(dim, 2))
+        self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-2)
+        self.residual_scale = nn.Parameter(torch.ones(1) * 1e-2)
+
+        # 静态偏置：设为常数 5.0，使得 sigmoid(5.0) ≈ 0.993 ≈ 1.0
+        self.register_buffer('static_alpha_const', torch.full((2,), 1000.0))
+
+        self.add_branch_out_to_residual = add_branch_out_to_residual
+        if add_branch_out_to_residual:
+            # beta 控制输出写回 (post)
+            self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, 1))
+            self.h_post_scale = nn.Parameter(torch.ones(1) * 1e-2)
+            self.register_buffer('static_beta_const', torch.full((1,), 0.0)) # sigmoid(0)*2 = 1.0
+
+        self.norm = nn.LayerNorm(dim, elementwise_affine=False)
+
+    def forward(self, x):
+        # x 形状: [B, L, D]
+        # 1. 计算动态权重 (与 mHC 逻辑一致)
+        normed = self.norm(x)
+        
+        # 计算 alpha (pre & res)
+        dynamic_alpha = (normed @ self.dynamic_alpha_fn) 
+        # 组合 scale
+        alpha_scales = torch.cat([self.pre_branch_scale, self.residual_scale])
+        alpha_logits = dynamic_alpha * alpha_scales + self.static_alpha_const
+        
+        # 分离并应用约束 (单流下 SK 简化为 Sigmoid 以保持动态性)
+        alpha_pre = torch.sigmoid(alpha_logits[..., 0:1])
+        alpha_res = torch.sigmoid(alpha_logits[..., 1:2])
+
+        # 2. Width Connection
+        branch_input = x * alpha_pre
+        residual_path = x * alpha_res
+
+        # 3. 准备回传函数
+        def add_residual_fn(branch_out):
+            if not self.add_branch_out_to_residual:
+                return branch_out
+            
+            # 计算 beta (post)
+            dynamic_beta = (normed @ self.dynamic_beta_fn) * self.h_post_scale
+            beta = torch.sigmoid(dynamic_beta + self.static_beta_const) * 2
+            
+            # Depth Connection
+            return branch_out * beta + residual_path
+
+        return branch_input, add_residual_fn
 
 
 def modulate(x, shift, scale):
@@ -194,86 +253,22 @@ class JiTBlock(nn.Module):
             nn.Linear(hidden_size, 6 * hidden_size, bias=True)
         )
         self.last_activations = None # [新增] 用于存储该层输出的特征
-        # --- 核心新增：全动态残差控制器 (n=1 增强版) ---
-        self.bottleneck_dim = 64
-        
-        # 为 Attention 和 MLP 分别设置控制器
-        # 每个控制器输出 3 部分：
-        # 1. g_res:  原始分支(残差)的增益向量 [D]
-        # 2. g_off:  动态偏置的门控向量 [D]
-        # 3. v_off:  动态偏置向量本身 [D]
-        self.ctrl_attn = nn.Sequential(
-            nn.Linear(hidden_size, self.bottleneck_dim, bias=False),
-            nn.SiLU(),
-            nn.Linear(self.bottleneck_dim, 3 * hidden_size, bias=True)
-        )
-        
-        self.ctrl_mlp = nn.Sequential(
-            nn.Linear(hidden_size, self.bottleneck_dim, bias=False),
-            nn.SiLU(),
-            nn.Linear(self.bottleneck_dim, 3 * hidden_size, bias=True)
-        )
-
-        # 模仿 mHC 的权限门控，给所有动态项一个初始的极小影响权重
-        self.dyn_scale = nn.Parameter(torch.ones(1) * 0.01)
-
-        self.initialize_dynamic_weights()
-
-    def initialize_dynamic_weights(self):
-        # 将控制器最后一层权重清零，确保初始输出完全由 bias 决定
-        nn.init.zeros_(self.ctrl_attn[-1].weight)
-        nn.init.zeros_(self.ctrl_mlp[-1].weight)
-        
-        d = self.ctrl_attn[-1].out_features // 3
-        with torch.no_grad():
-            # 1. 原始残差增益 (0~d): 初始设为 0，Sigmoid(0)*2 = 1.0 (保持原始残差强度)
-            self.ctrl_attn[-1].bias[:d].fill_(0.0)
-            self.ctrl_mlp[-1].bias[:d].fill_(0.0)
-            
-            # 2. 偏置门控 (d~2d): 初始设为 -4.0，Sigmoid(-4.0) 接近 0 (关闭动态偏置路径)
-            self.ctrl_attn[-1].bias[d:2*d].fill_(-4.0)
-            self.ctrl_mlp[-1].bias[d:2*d].fill_(-4.0)
-            
-            # 3. 偏置向量本身 (2d~3d): 初始设为 0
-            self.ctrl_attn[-1].bias[2*d:].fill_(0.0)
-            self.ctrl_mlp[-1].bias[2*d:].fill_(0.0)
+        self.dy_attn = DyConnection(hidden_size)
+        self.dy_mlp = DyConnection(hidden_size)
 
     @torch.compile
-    def forward(self, x, c, feat_rope=None):
+    def forward(self, x,  c, feat_rope=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
-
-        # --- [1. Attention 阶段] ---
-        normed_x_attn = self.norm1(x)
+        # Attn 阶段
+        attn_in, add_res_attn = self.dy_attn(x)
+        attn_out = self.attn(modulate(self.norm1(attn_in), shift_msa, scale_msa), rope=feat_rope)
+        x = add_res_attn(gate_msa.unsqueeze(1) * attn_out)
         
-        # 1. 算原始残差 (保留原本的强度 1.0)
-        raw_res_attn = gate_msa.unsqueeze(1) * self.attn(modulate(normed_x_attn, shift_msa, scale_msa), rope=feat_rope)
+        # MLP 阶段
+        mlp_in, add_res_mlp = self.dy_mlp(x)
+        mlp_out = self.mlp(modulate(self.norm2(mlp_in), shift_mlp, scale_mlp))
+        x = add_res_mlp(gate_mlp.unsqueeze(1) * mlp_out)
         
-        # 2. 算动态控制参数 (简单清晰，不要加 global_ctx 增加干扰)
-        dyn_p_attn = self.ctrl_attn(normed_x_attn)
-        g_res_attn, g_off_attn, v_off_attn = dyn_p_attn.chunk(3, dim=-1)
-        
-        # 3. 组合最终残差
-        # 原始残差的增益：(sigmoid * 2) 初始为 1.0，不缩放
-        # 动态偏移量：乘以 self.dyn_scale (0.01)，初始为 0
-        final_res_attn = (torch.sigmoid(g_res_attn) * 2.0) * raw_res_attn + \
-                         (torch.sigmoid(g_off_attn) * v_off_attn) * self.dyn_scale
-        
-        x = x + final_res_attn
-
-        # --- [2. MLP 阶段] ---
-        normed_x_mlp = self.norm2(x)
-        raw_res_mlp = gate_mlp.unsqueeze(1) * self.mlp(modulate(normed_x_mlp, shift_mlp, scale_mlp))
-        
-        dyn_p_mlp = self.ctrl_mlp(normed_x_mlp)
-        g_res_mlp, g_off_mlp, v_off_mlp = dyn_p_mlp.chunk(3, dim=-1)
-
-        final_res_mlp = (torch.sigmoid(g_res_mlp) * 2.0) * raw_res_mlp + \
-                        (torch.sigmoid(g_off_mlp) * v_off_mlp) * self.dyn_scale
-        
-        x = x + final_res_mlp
-
-        if not self.training:
-            self.last_activations = x.detach().clone()
         return x
 
 class JiT(nn.Module):

@@ -134,14 +134,23 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 20
 
-    optimizer.zero_grad()
+    if isinstance(optimizer, list):
+        for opt in optimizer:
+            opt.zero_grad()
+    else:
+        optimizer.zero_grad()
 
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
     for data_iter_step, (x, labels) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         # per iteration (instead of per epoch) lr scheduler
-        lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
+        # --- 替换这里的学习率调度 ---
+        if isinstance(optimizer, list):
+            for opt in optimizer:
+                lr_sched.adjust_learning_rate(opt, data_iter_step / len(data_loader) + epoch, args)
+        else:
+            lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
 
         # normalize image to [-1, 1]
         x = x.to(device, non_blocking=True).to(torch.float32).div_(255)
@@ -156,16 +165,28 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             print("Loss is {}, stopping training".format(loss_value))
             sys.exit(1)
 
-        optimizer.zero_grad()
+        if isinstance(optimizer, list):
+            for opt in optimizer: opt.zero_grad()
+        else:
+            optimizer.zero_grad()
+
         loss.backward()
-        optimizer.step()
+
+        # --- 替换原来的 optimizer.step() ---
+        if isinstance(optimizer, list):
+            for opt in optimizer: opt.step()
+        else:
+            optimizer.step()
 
         torch.cuda.synchronize()
 
         model_without_ddp.update_ema()
 
         metric_logger.update(loss=loss_value)
-        lr = optimizer.param_groups[0]["lr"]
+        if isinstance(optimizer, list):
+            lr = optimizer[0].param_groups[0]["lr"]  # 记录第一个优化器(AdamW)的lr作参考
+        else:
+            lr = optimizer.param_groups[0]["lr"]
         metric_logger.update(lr=lr)
 
         loss_value_reduce = misc.all_reduce_mean(loss_value)
