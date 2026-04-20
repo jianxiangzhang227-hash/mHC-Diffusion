@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from model_jit_dy import JiT_models
+from model_jit_dy_2 import JiT_models
 
 
 class Denoiser(nn.Module):

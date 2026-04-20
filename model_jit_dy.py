@@ -268,7 +268,9 @@ class JiTBlock(nn.Module):
         mlp_in, add_res_mlp = self.dy_mlp(x)
         mlp_out = self.mlp(modulate(self.norm2(mlp_in), shift_mlp, scale_mlp))
         x = add_res_mlp(gate_mlp.unsqueeze(1) * mlp_out)
-        
+        if not self.training:
+            # 这里的 x 形状是 [B, L, D]
+            self.last_activations = x.detach().clone()
         return x
 
 class JiT(nn.Module):

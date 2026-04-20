@@ -502,24 +502,44 @@ def main(args):
         if getattr(args, 'evaluate_gen', False):
             print("! [Evaluation Mode] Skipping optimizer restore to avoid structural conflicts.")
         elif 'optimizer' in checkpoint:
+            # 统一转为列表处理
             local_optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
             ckpt_optimizer_states = checkpoint['optimizer'] if isinstance(checkpoint['optimizer'], list) else [checkpoint['optimizer']]
             
+            # 为了安全，复制一份快照状态列表
+            unused_ckpt_states = list(ckpt_optimizer_states)
+            
+            print(f"\n>>> [RESUME] Starting Robust Optimizer Matching ({len(local_optimizers)} optimizers)...")
+
             for i, local_opt in enumerate(local_optimizers):
-                local_group_count = len(local_opt.param_groups)
-                matched = False
-                for state_idx, state_dict in enumerate(ckpt_optimizer_states):
-                    ckpt_group_count = len(state_dict['param_groups'])
-                    if local_group_count == ckpt_group_count:
-                        try:
-                            local_opt.load_state_dict(state_dict)
-                            print(f"  ✓ Matched & Loaded: Local Opt {i} <-> Ckpt State {state_idx} (Groups: {local_group_count})")
-                            matched = True
-                            break
-                        except Exception:
-                            continue
-                if not matched:
-                    print(f"  ! Warning: Could not find a matching state for Local Opt {i}. Starting fresh.")
+                # 1. 提取本地优化器的特征 (获取第一个参数组的所有 Key)
+                local_keys = set(local_opt.param_groups[0].keys())
+                local_type = "Muon" if 'momentum' in local_keys else "AdamW"
+                local_groups = len(local_opt.param_groups)
+                
+                matched_state_idx = -1
+                
+                # 2. 在快照中寻找特征一致的状态
+                for j, state_dict in enumerate(unused_ckpt_states):
+                    ckpt_keys = set(state_dict['param_groups'][0].keys())
+                    ckpt_type = "Muon" if 'momentum' in ckpt_keys else "AdamW"
+                    ckpt_groups = len(state_dict['param_groups'])
+                    
+                    # 匹配准则：类型(签名)一致 且 参数组数量一致
+                    if local_type == ckpt_type and local_groups == ckpt_groups:
+                        matched_state_idx = j
+                        break
+                
+                # 3. 执行加载
+                if matched_state_idx != -1:
+                    state_to_load = unused_ckpt_states.pop(matched_state_idx)
+                    local_opt.load_state_dict(state_to_load)
+                    print(f"  ✓ Success: Local Opt {i} ({local_type}) matched with Checkpoint State.")
+                else:
+                    print(f"  [!] CRITICAL WARNING: Local Opt {i} ({local_type}, {local_groups} groups) FOUND NO MATCH!")
+                    print(f"      This optimizer will start with FRESH states (Momentum will be reset).")
+
+            print(">>> [RESUME] Optimizer state restoration complete.\n")
         
         del checkpoint
         if global_rank == 0: print("✓ Checkpoint handling complete.\n")

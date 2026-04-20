@@ -13,62 +13,218 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+# 这个是只进行全局旋转，也就是condition决定旋转角度
 class DyConnection(nn.Module):
-    def __init__(self, dim, add_branch_out_to_residual=True):
+    def __init__(self, dim):
         super().__init__()
-        # 1. 动态权重生成器 (与 finetune 完全一致)
-        # alpha 控制输入路由 (pre) 和 残差直通 (res)
-        # 输入 dim，输出 1(pre) + 1(res) = 2
-        self.dynamic_alpha_fn = nn.Parameter(torch.zeros(dim, 2))
-        self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-2)
-        self.residual_scale = nn.Parameter(torch.ones(1) * 1e-2)
-
-        # 静态偏置：设为常数 5.0，使得 sigmoid(5.0) ≈ 0.993 ≈ 1.0
-        self.register_buffer('static_alpha_const', torch.full((2,), 1000.0))
-
-        self.add_branch_out_to_residual = add_branch_out_to_residual
-        if add_branch_out_to_residual:
-            # beta 控制输出写回 (post)
-            self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, 1))
-            self.h_post_scale = nn.Parameter(torch.ones(1) * 1e-2)
-            self.register_buffer('static_beta_const', torch.full((1,), 0.0)) # sigmoid(0)*2 = 1.0
-
-        self.norm = nn.LayerNorm(dim, elementwise_affine=False)
-
-    def forward(self, x):
-        # x 形状: [B, L, D]
-        # 1. 计算动态权重 (与 mHC 逻辑一致)
-        normed = self.norm(x)
+        self.dim = dim
         
-        # 计算 alpha (pre & res)
-        dynamic_alpha = (normed @ self.dynamic_alpha_fn) 
-        # 组合 scale
-        alpha_scales = torch.cat([self.pre_branch_scale, self.residual_scale])
-        alpha_logits = dynamic_alpha * alpha_scales + self.static_alpha_const
+        # --- 1. 动态旋转映射网络 (基于全局条件 c) ---
+        # 这里的输入不再是 x，而是条件 c (形状: [B, dim])
+        self.norm_c = nn.LayerNorm(dim, elementwise_affine=False)
         
-        # 分离并应用约束 (单流下 SK 简化为 Sigmoid 以保持动态性)
-        alpha_pre = torch.sigmoid(alpha_logits[..., 0:1])
-        alpha_res = torch.sigmoid(alpha_logits[..., 1:2])
+        # 生成 Pre-Rotation 角度 (进入计算层前)
+        self.dynamic_alpha_fn = nn.Parameter(torch.zeros(dim, dim // 2))
+        self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-4)
 
-        # 2. Width Connection
-        branch_input = x * alpha_pre
-        residual_path = x * alpha_res
+        # 生成 Post-Rotation 角度 (写回残差流前)
+        self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, dim // 2))
+        self.h_post_scale = nn.Parameter(torch.ones(1) * 1e-4)
 
-        # 3. 准备回传函数
-        def add_residual_fn(branch_out):
-            if not self.add_branch_out_to_residual:
-                return branch_out
+    def _apply_global_rotation(self, x, theta):
+        """
+        内部旋转实现：将 D 维向量看作 D/2 个复数平面进行旋转
+        x: [B, L, D]
+        theta: [B, 1, D//2]  <-- 核心：所有 Token 共享这一个角度
+        """
+        B, L, D = x.shape
+        x_grouped = x.view(B, L, D // 2, 2)
+        
+        cos = theta.cos().unsqueeze(-1) # [B, 1, D//2, 1]
+        sin = theta.sin().unsqueeze(-1) # [B, 1, D//2, 1]
+        
+        x1 = x_grouped[..., 0]
+        x2 = x_grouped[..., 1]
+        
+        # 复数乘法旋转
+        x_rot = torch.stack([
+            x1 * cos.squeeze(-1) - x2 * sin.squeeze(-1),
+            x1 * sin.squeeze(-1) + x2 * cos.squeeze(-1)
+        ], dim=-1)
+        
+        return x_rot.view(B, L, D)
+
+    def forward(self, x, c):
+        """
+        x: [B, L, D] (特征)
+        c: [B, D]    (时间步+类别条件)
+        """
+        # 1. 根据当前的时间步 c，计算全局统一的 Pre 旋转角度
+        normed_c = self.norm_c(c)
+        # [B, D] @ [D, D//2] -> [B, D//2] -> unsqueeze(1) -> [B, 1, D//2]
+        theta_pre = ((normed_c @ self.dynamic_alpha_fn) * self.pre_branch_scale).unsqueeze(1)
+        
+        # 对输入的所有 Token 进行统一旋转
+        x_rot_pre = self._apply_global_rotation(x, theta_pre)
+        branch_input = x_rot_pre
+
+        def add_residual_fn(branch_out, gate):
+            # 2. 根据当前的时间步 c，计算全局统一的 Post 旋转角度
+            theta_post = ((normed_c @ self.dynamic_beta_fn) * self.h_post_scale).unsqueeze(1)
             
-            # 计算 beta (post)
-            dynamic_beta = (normed @ self.dynamic_beta_fn) * self.h_post_scale
-            beta = torch.sigmoid(dynamic_beta + self.static_beta_const) * 2
+            # 对分支的输出结果进行统一旋转
+            y_rot_post = self._apply_global_rotation(branch_out, theta_post)
             
-            # Depth Connection
-            return branch_out * beta + residual_path
+            # 3. 执行残差组合 (保持 JiT 原始门控缩放)
+            return x_rot_pre + gate.unsqueeze(1) * y_rot_post
 
         return branch_input, add_residual_fn
 
+'''
+这个旋转是局部旋转，旋转角度有输入x决定
+class DyConnection(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+        # 瓶颈维度，通常设为 dim//8 或 dim//16
+        # 既能增强非线性，又能大幅减少参数量（虽然微调不在乎参数量，但利于泛化）
+        self.bottleneck_dim = dim // 8 
 
+        # --- Pre-Rotation 增强映射 ---
+        self.dynamic_alpha_fn_1 = nn.Parameter(torch.zeros(dim, self.bottleneck_dim))
+        self.dynamic_alpha_fn_2 = nn.Parameter(torch.zeros(self.bottleneck_dim, dim // 2))
+        self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-4)
+
+        # --- Post-Rotation 增强映射 ---
+        self.dynamic_beta_fn_1 = nn.Parameter(torch.zeros(dim, self.bottleneck_dim))
+        self.dynamic_beta_fn_2 = nn.Parameter(torch.zeros(self.bottleneck_dim, dim // 2))
+        self.h_post_scale = nn.Parameter(torch.ones(1) * 1e-4)
+
+        self.norm = nn.LayerNorm(dim, elementwise_affine=False)
+        self.act = nn.SiLU()
+
+    def _get_theta(self, x, fn1, fn2, scale):
+        # 映射路径：LN -> Linear -> SiLU -> Linear -> Scale
+        h = self.norm(x)
+        h = h @ fn1
+        h = self.act(h)
+        h = h @ fn2
+        return h * scale
+
+    def _apply_grouped_rotation(self, x, theta):
+        B, L, D = x.shape
+        x_grouped = x.view(B, L, D // 2, 2)
+        cos = theta.cos().unsqueeze(-1)
+        sin = theta.sin().unsqueeze(-1)
+        x1, x2 = x_grouped[..., 0], x_grouped[..., 1]
+        
+        x_rot = torch.stack([
+            x1 * cos.squeeze(-1) - x2 * sin.squeeze(-1),
+            x1 * sin.squeeze(-1) + x2 * cos.squeeze(-1)
+        ], dim=-1)
+        return x_rot.view(B, L, D)
+
+    def forward(self, x):
+        # 1. 计算 Pre 角度 (非线性)
+        theta_pre = self._get_theta(x, self.dynamic_alpha_fn_1, self.dynamic_alpha_fn_2, self.pre_branch_scale)
+        x_rot_pre = self._apply_grouped_rotation(x, theta_pre)
+        
+        branch_input = x_rot_pre
+
+        def add_residual_fn(branch_out, gate):
+            # 2. 计算 Post 角度 (非线性)
+            theta_post = self._get_theta(branch_out, self.dynamic_beta_fn_1, self.dynamic_beta_fn_2, self.h_post_scale)
+            y_rot_post = self._apply_grouped_rotation(branch_out, theta_post)
+            
+            # 3. 最终组合
+            return x_rot_pre + gate.unsqueeze(1) * y_rot_post
+
+        return branch_input, add_residual_fn
+'''
+'''
+# 这个是全局旋转+局部缩放
+class DyConnection(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+        
+        # ==========================================
+        # 1. 旋转部分 (基于全局条件 c) -> 优化器: Muon
+        # ==========================================
+        # 命名 dynamic_alpha_fn / dynamic_beta_fn 适配 main 脚本
+        self.dynamic_alpha_fn = nn.Parameter(torch.zeros(dim, dim // 2)) # Pre-Rotation 矩阵
+        self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, dim // 2))  # Post-Rotation 矩阵
+        
+        # 旋转缩放因子 (AdamW)
+        self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-4)
+        self.h_post_scale = nn.Parameter(torch.ones(1) * 1e-4)
+
+        # ==========================================
+        # 2. 缩放部分 (基于局部输入 x) -> 优化器: Muon
+        # ==========================================
+        # 新增两个映射矩阵，main 脚本通过 is_matrix (ndim=2) 会自动将其送入 Muon
+        self.scaling_alpha_fn = nn.Parameter(torch.zeros(dim, 1)) # Pre-Scaling 映射
+        self.scaling_beta_fn = nn.Parameter(torch.zeros(dim, 1))  # Post-Scaling 映射
+        
+        # 缩放因子专用的微调比例 (AdamW)
+        self.pre_scale_factor = nn.Parameter(torch.ones(1) * 1e-2)
+        self.post_scale_factor = nn.Parameter(torch.ones(1) * 1e-2)
+
+        # ==========================================
+        # 3. 辅助组件
+        # ==========================================
+        self.norm_x = nn.LayerNorm(dim, elementwise_affine=False)
+        self.norm_c = nn.LayerNorm(dim, elementwise_affine=False)
+        
+        # 静态偏置 (Buffer): 确保初始状态 scaling=1.0
+        self.register_buffer('static_scale_pre', torch.full((1,), 5.0)) # Sigmoid(5) ≈ 1
+        self.register_buffer('static_scale_post', torch.full((1,), 0.0)) # Sigmoid(0)*2 = 1
+
+    def _apply_rotation(self, x, theta):
+        """通用 2D 分组旋转"""
+        B, L, D = x.shape
+        x_grouped = x.view(B, L, D // 2, 2)
+        cos = theta.cos().unsqueeze(-1)
+        sin = theta.sin().unsqueeze(-1)
+        x1, x2 = x_grouped[..., 0], x_grouped[..., 1]
+        x_rot = torch.stack([
+            x1 * cos.squeeze(-1) - x2 * sin.squeeze(-1),
+            x1 * sin.squeeze(-1) + x2 * cos.squeeze(-1)
+        ], dim=-1)
+        return x_rot.view(B, L, D)
+
+    def forward(self, x, c):
+        # --- A. 准备旋转 (全局) ---
+        normed_c = self.norm_c(c)
+        theta_pre = ((normed_c @ self.dynamic_alpha_fn) * self.pre_branch_scale).unsqueeze(1)
+        
+        # --- B. 准备缩放 (局部) ---
+        normed_x = self.norm_x(x)
+        # s_pre 形状: [B, L, 1]
+        s_pre = torch.sigmoid((normed_x @ self.scaling_alpha_fn) * self.pre_scale_factor + self.static_scale_pre)
+        
+        # 1. 执行 Pre-Rotation + Pre-Scaling
+        # 先转基底，再调强度
+        x_rotated_pre = self._apply_rotation(x, theta_pre)
+        branch_input = x_rotated_pre * s_pre
+
+        def add_residual_fn(branch_out, gate):
+            # --- C. 准备 Post 旋转与缩放 ---
+            # 这里的 scaling 依赖于分支输出
+            normed_out = self.norm_x(branch_out)
+            
+            theta_post = ((normed_c @ self.dynamic_beta_fn) * self.h_post_scale).unsqueeze(1)
+            s_post = torch.sigmoid((normed_out @ self.scaling_beta_fn) * self.post_scale_factor + self.static_scale_post) * 2
+            
+            # 2. 执行 Post-Rotation + Post-Scaling
+            y_rot_post = self._apply_rotation(branch_out, theta_post)
+            
+            # 3. 组合最终残差
+            # 结果 = Pre 旋转后的输入 + (JiT 门控 * 动态缩放 * Post 旋转后的增量)
+            return x_rotated_pre + gate.unsqueeze(1) * s_post * y_rot_post
+
+        return branch_input, add_residual_fn
+'''
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
@@ -259,16 +415,25 @@ class JiTBlock(nn.Module):
     @torch.compile
     def forward(self, x,  c, feat_rope=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
-        # Attn 阶段
-        attn_in, add_res_attn = self.dy_attn(x)
-        attn_out = self.attn(modulate(self.norm1(attn_in), shift_msa, scale_msa), rope=feat_rope)
-        x = add_res_attn(gate_msa.unsqueeze(1) * attn_out)
+        # ==========================================
+        # --- Attention 阶段 (全局一致旋转) ---
+        # ==========================================
+        # 1. 传入 x 和 c，进行全局旋转
+        attn_in, add_res_attn = self.dy_attn(x, c)
+        # 2. 在旋转后的空间进行 Attention 
+        y_attn = self.attn(modulate(self.norm1(attn_in), shift_msa, scale_msa), rope=feat_rope)
+        # 3. 输出再次全局旋转，并带上原始 gate 加回残差
+        x = add_res_attn(y_attn, gate_msa)
         
-        # MLP 阶段
-        mlp_in, add_res_mlp = self.dy_mlp(x)
-        mlp_out = self.mlp(modulate(self.norm2(mlp_in), shift_mlp, scale_mlp))
-        x = add_res_mlp(gate_mlp.unsqueeze(1) * mlp_out)
-        
+        # ==========================================
+        # --- MLP 阶段 (全局一致旋转) ---
+        # ==========================================
+        mlp_in, add_res_mlp = self.dy_mlp(x, c)
+        y_mlp = self.mlp(modulate(self.norm2(mlp_in), shift_mlp, scale_mlp))
+        x = add_res_mlp(y_mlp, gate_mlp)
+        if not self.training:
+            # 这里的 x 形状是 [B, L, D]
+            self.last_activations = x.detach().clone()
         return x
 
 class JiT(nn.Module):
