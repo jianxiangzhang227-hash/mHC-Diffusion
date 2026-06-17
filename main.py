@@ -17,18 +17,21 @@ import util.misc as misc
 import copy
 from engine import train_one_epoch, evaluate
 
-from denoiser import Denoiser
-from collections import OrderedDict
-from PIL import Image
-from torch.utils.data import Dataset
+from denoiser import Denoiser   # 修改为 v2 版本
+import zipfile
+import io
+from torch.utils.data import Dataset # 你的代码片段里有这个
 from muon import Muon
+# 增加这一行
 from peft import LoraConfig, get_peft_model
+# 添加wandb支持
 try:
     import wandb
     WANDB_AVAILABLE = True
 except ImportError:
     WANDB_AVAILABLE = False
     print("Warning: wandb not available. Install with: pip install wandb")
+# --- 核心修复：防止编译优化器对 LoRA 缩放标量报错 ---
 import torch._inductor.config as inductor_config
 inductor_config.pattern_matcher = False
 def get_args_parser():
@@ -162,104 +165,66 @@ def get_args_parser():
                         help='Only train dynamic mHC parameters (dynamic_alpha_fn/beta_fn and scales).')
 
     parser.add_argument('--jit_use_muon', action='store_true', help='Use Muon for JiT backbone')
-    parser.add_argument('--jit_blr', type=float, default=None, help='Base learning rate for JiT (AdamW)')
+    parser.add_argument('--jit_blr', type=float, default=None, help='Base learning rate for JiT')
     parser.add_argument('--jit_muon_lr', type=float, default=0.02, help='Learning rate for JiT (Muon)')
-    parser.add_argument('--use_long_res', action='store_true', help='Enable DiverseDiT-style long residual connections and train those parameters')
-    # LoRA Specific
-    parser.add_argument('--use_lora', action='store_true', help='Use LoRA on top of mHC-JiT')
-    parser.add_argument('--lora_r', type=int, default=16, help='LoRA rank')
-    parser.add_argument('--lora_alpha', type=int, default=32, help='LoRA alpha')
+    parser.add_argument('--use_long_res', action='store_true')
+    parser.add_argument('--use_lora', action='store_true')
+    parser.add_argument('--lora_r', type=int, default=16)
+    parser.add_argument('--lora_alpha', type=int, default=32)
     return parser
 
 def main(args):
     misc.init_distributed_mode(args)
-    print('Job directory:', os.path.dirname(os.path.realpath(__file__)))
-    print("Arguments:\n{}".format(args).replace(', ', ',\n'))
-
     device = torch.device(args.device)
 
-    # Set seeds for reproducibility
     seed = args.seed + misc.get_rank()
     torch.manual_seed(seed)
     np.random.seed(seed)
-
     cudnn.benchmark = True
 
     num_tasks = misc.get_world_size()
     global_rank = misc.get_rank()
 
-    # Set up TensorBoard logging (only on main process)
     if global_rank == 0 and args.output_dir is not None:
         os.makedirs(args.output_dir, exist_ok=True)
         log_writer = SummaryWriter(log_dir=args.output_dir)
     else:
         log_writer = None
 
-    # Initialize wandb (only on main process)
     if args.use_wandb and WANDB_AVAILABLE and global_rank == 0:
         if args.wandb_run_name is None:
-            args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}_lr{args.lr if args.lr else args.blr}"
-        wandb.init(
-            project=args.wandb_project,
-            entity=args.wandb_entity,
-            name=args.wandb_run_name,
-            id=args.wandb_id,                
-            resume="allow",           
-            config=vars(args),
-            dir=args.output_dir
-        )
-        print(f"Initialized W&B run: {wandb.run.name}")
+            args.wandb_run_name = f"{args.model}_bs{args.batch_size * num_tasks}"
+        wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.wandb_run_name, id=args.wandb_id, resume="allow", config=vars(args), dir=args.output_dir)
 
-    # Data augmentation transforms
     transform_train = transforms.Compose([
         transforms.Lambda(lambda img: center_crop_arr(img, args.img_size)),
         transforms.RandomHorizontalFlip(),
         transforms.PILToTensor()
     ])
 
-    train_dir = args.data_path
-    print(f"Loading ImageFolder from {train_dir}...")
-
-    dataset_train = datasets.ImageFolder(
-        root=train_dir,
-        transform=transform_train
-    )
-    sampler_train = torch.utils.data.DistributedSampler(
-        dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True
-    )
-    print("Sampler_train =", sampler_train)
-
-    data_loader_train = torch.utils.data.DataLoader(
-        dataset_train, sampler=sampler_train,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        pin_memory=args.pin_mem,
-        drop_last=True
-    )
+    dataset_train = datasets.ImageFolder(root=args.data_path, transform=transform_train)
+    sampler_train = torch.utils.data.DistributedSampler(dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True)
+    data_loader_train = torch.utils.data.DataLoader(dataset_train, sampler=sampler_train, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=args.pin_mem, drop_last=True)
 
     torch._dynamo.config.cache_size_limit = 128
     torch._dynamo.config.optimize_ddp = False
 
-    # Create denoiser
     model = Denoiser(args)
     model.net.use_checkpoint = args.use_checkpoint
-    print(f"\n[DEBUG CHECK] Model Finetune Mode: {model.net.finetune_mode}")
-    if getattr(args, 'finetune', False) and not model.net.finetune_mode:
-        raise RuntimeError("CRITICAL ERROR: Args has --finetune, but Model is running in Standard Mode! Check Denoiser.__init__.")
     model.to(device)
 
     eff_batch_size = args.batch_size * misc.get_world_size()
     if args.lr is None:
         args.lr = args.blr * eff_batch_size / 256
-        
+    
     args.jit_lr = None
     if args.jit_blr is not None:
         args.jit_lr = args.jit_blr * eff_batch_size / 256
     elif (not args.finetune) or args.full_finetune:
         args.jit_lr = args.lr
 
-    print("Base lr: {:.2e}".format(args.lr * 256 / eff_batch_size))
     print("Actual lr: {:.2e}".format(args.lr))
+    print("Actual jit_lr: {:.2e}".format(args.jit_lr if args.jit_lr else 0))
     print("Effective batch size: %d" % eff_batch_size)
 
     model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
@@ -268,122 +233,44 @@ def main(args):
     model_without_ddp.ema_params1 = copy.deepcopy(list(model_without_ddp.parameters()))
     model_without_ddp.ema_params2 = copy.deepcopy(list(model_without_ddp.parameters()))
 
+    finetune_mode = getattr(args, 'finetune', False)
     checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
     
-    finetune_mode = getattr(args, 'finetune', False)
-    finetune_freeze = False  
-    
     if checkpoint_path and os.path.exists(checkpoint_path):
-        print("\n" + "="*70)
-        if finetune_mode:
-            print("[FINETUNE RESUME MODE] Resuming finetune training from checkpoint...")
-        else:
-            print("[FULL TRAINING RESUME MODE] Resuming full training from checkpoint...")
-        
         checkpoint = torch.load(checkpoint_path, map_location='cpu')
         model_without_ddp.load_state_dict(checkpoint['model'], strict=False)
-
         ema_state_dict1 = checkpoint.get('model_ema1', {})
         ema_state_dict2 = checkpoint.get('model_ema2', {})
         model_without_ddp.ema_params1 = [ema_state_dict1.get(name, param.data).cuda() if isinstance(ema_state_dict1, dict) else param.data.cuda() for name, param in model_without_ddp.named_parameters()]
         model_without_ddp.ema_params2 = [ema_state_dict2.get(name, param.data).cuda() if isinstance(ema_state_dict2, dict) else param.data.cuda() for name, param in model_without_ddp.named_parameters()]
-        
-        print(f"✓ Resumed model weights from {args.resume}")
-        print(f"✓ Restored EMA states")
-        print("="*70 + "\n")
-        
         finetune_freeze = finetune_mode
-
     elif finetune_mode:
-        if global_rank == 0: print("[RESUME DEBUG] Match! Entering Condition: Finetune Init (New Start)")
-        print("\n" + "!"*30 + " [H-MODEL WEIGHT CHECK] " + "!"*30)
         if not os.path.exists(args.pretrained_path):
             raise ValueError(f"Finetune path missing: {args.pretrained_path}")
-            
         checkpoint = torch.load(args.pretrained_path, map_location='cpu')
         raw_state_dict = checkpoint.get('model_ema1', checkpoint.get('model', None))
-
-        def strip_prefix(state_dict, prefix):
-            return {k[len(prefix):] if k.startswith(prefix) else k: v for k, v in state_dict.items()}
-
+        def strip_prefix(state_dict, prefix): return {k[len(prefix):] if k.startswith(prefix) else k: v for k, v in state_dict.items()}
         def normalize_state_dict(state_dict, model_keys):
-            if len(state_dict) == 0:
-                return state_dict
+            if len(state_dict) == 0: return state_dict
             sample_key = next(iter(state_dict))
-            if sample_key.startswith('module.'):
-                state_dict = strip_prefix(state_dict, 'module.')
-                sample_key = next(iter(state_dict))
-            if any(k.startswith('net.') for k in model_keys) and not sample_key.startswith('net.'):
-                state_dict = {'net.' + k: v for k, v in state_dict.items()}
-            elif not any(k.startswith('net.') for k in model_keys) and sample_key.startswith('net.'):
-                state_dict = strip_prefix(state_dict, 'net.')
+            if sample_key.startswith('module.'): state_dict = strip_prefix(state_dict, 'module.')
+            if any(k.startswith('net.') for k in model_keys) and not next(iter(state_dict)).startswith('net.'): state_dict = {'net.' + k: v for k, v in state_dict.items()}
             return state_dict
-
         model_keys = list(model_without_ddp.state_dict().keys())
         state_dict = normalize_state_dict(raw_state_dict, model_keys)
-
-        msg = model_without_ddp.load_state_dict(state_dict, strict=False)
-        
-        backbone_missing = [k for k in msg.missing_keys if '.mhc_' not in k and '.long_res.' not in k]
-        
-        print(f"✓ Matched keys count: {len(state_dict.keys()) - len(msg.unexpected_keys) if hasattr(msg, 'unexpected_keys') else 'Checked'}")
-        print(f"✓ Total Missing keys: {len(msg.missing_keys)}")
-        print(f"✓ CRITICAL: Missing Backbone keys: {len(backbone_missing)}")
-        
-        if len(backbone_missing) > 0:
-            print("\n[!!!] THE FOLLOWING BACKBONE LAYERS ARE RANDOM (NOT LOADED):")
-            for k in backbone_missing[:10]:
-                print(f"    - {k}")
-            print(f"    ... and {len(backbone_missing)-10} more.")
-            print("\n[ERROR] Your checkpoint does not match the H-Model architecture (Depth/Dim mismatch).")
-            print("Please verify if you are loading a JiT-B checkpoint into a JiT-H model.")
-            sys.exit(1)
-
+        model_without_ddp.load_state_dict(state_dict, strict=False)
         model_without_ddp.ema_params1 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
         model_without_ddp.ema_params2 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
-        
-        print("✓ H-Model Identity path verified. Backbone 100% loaded.")
-        print("!"*70 + "\n")
         finetune_freeze = True
 
     if getattr(args, 'use_lora', False):
-        from peft import LoraConfig, get_peft_model
-        print(f"\nInjecting LoRA with rank={args.lora_r}, alpha={args.lora_alpha}...")
-        lora_config = LoraConfig(
-            r=args.lora_r,
-            lora_alpha=args.lora_alpha,
-            target_modules=["qkv", "proj", "w12", "w3"],
-            lora_dropout=0.0,
-            bias="none",
-        )
+        lora_config = LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha, target_modules=["qkv", "proj", "w12", "w3"], lora_dropout=0.0, bias="none")
         model_without_ddp.net = get_peft_model(model_without_ddp.net, lora_config)
-        if global_rank == 0:
-            model_without_ddp.net.print_trainable_parameters()
-
         model_without_ddp.ema_params1 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
         model_without_ddp.ema_params2 = [p.data.clone().cuda() for p in model_without_ddp.parameters()]
-        print("✓ EMA re-synced after LoRA injection.\n")
 
     if finetune_freeze:
-        ft_static = getattr(args, 'train_static_only', False)
-        ft_dynamic = getattr(args, 'train_dynamic_only', False)
         is_full = getattr(args, 'full_finetune', False)
-
-        if ft_static and ft_dynamic:
-            print("[WARNING] Both static and dynamic only flags detected. Defaulting to BOTH.")
-            ft_static, ft_dynamic = False, False
-
-        print("\n" + "="*70)
-        if is_full:
-            print("[FULL FINETUNE MODE] All parameters are set to TRAINABLE.")
-        else:
-            subset_str = "STATIC ONLY" if ft_static else ("DYNAMIC ONLY" if ft_dynamic else "ALL mHC")
-            print(f"[PARAM FREEZING] Finetuning Mode: {subset_str}")
-
-        frozen_params = 0
-        trainable_params = 0
-        trained_param_names = []
-        
         for name, param in model_without_ddp.named_parameters():
             if is_full:
                 param.requires_grad = True
@@ -391,254 +278,113 @@ def main(args):
                 is_mhc = ('.mhc_attn.' in name or '.mhc_mlp.' in name)
                 is_long_res = getattr(args, 'use_long_res', False) and '.long_res.' in name
                 is_lora = ('lora_A' in name or 'lora_B' in name)
-
                 if is_mhc:
                     is_static_name = ('static_alpha' in name or 'static_beta' in name or 'norm.weight' in name)
                     is_dynamic_name = ('dynamic_alpha_fn' in name or 'dynamic_beta_fn' in name or '_scale' in name)
                     is_condition_name = ('alpha_modulation' in name or 'beta_modulation' in name)
-                    
-                    if ft_static:
-                        param.requires_grad = is_static_name or is_condition_name
-                    elif ft_dynamic:
-                        param.requires_grad = is_dynamic_name or is_condition_name
-                    else:
-                        param.requires_grad = True
-                elif is_lora or is_long_res:
-                    param.requires_grad = True
-                else:
-                    param.requires_grad = False
+                    if args.train_static_only: param.requires_grad = is_static_name or is_condition_name
+                    elif args.train_dynamic_only: param.requires_grad = is_dynamic_name or is_condition_name
+                    else: param.requires_grad = True
+                elif is_lora or is_long_res: param.requires_grad = True
+                else: param.requires_grad = False
 
-            if param.requires_grad:
-                trainable_params += param.numel()
-                trained_param_names.append(name)
-            else:
-                frozen_params += param.numel()
-        
-        print(f"✓ Frozen backbone parameters:    {frozen_params / 1e6:.2f} M")
-        print(f"✓ Trainable parameters ({subset_str if not is_full else 'Full'}): {trainable_params / 1e6:.2f} M")
-        print("="*70 + "\n")
-
-    if global_rank == 0:
-        try:
-            sample_mhc_param = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
-            num_streams_in_model = sample_mhc_param.shape[0]
-            print("\n" + "★"*50)
-            print("[mHC ARCHITECTURE CHECK]")
-            print(f"-> Target Number of Streams (n) = {num_streams_in_model}")
-            print(f"-> Static Alpha Shape: {list(sample_mhc_param.shape)}")
-        except Exception as e:
-            print(f"\n[WARNING] Could not extract mHC streams info: {e}\n")
-
-    print("Model =", model)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Number of trainable parameters: {n_params/1e6:.6f}M (freeze enabled: {finetune_freeze})")
-    if global_rank == 0:
-        try:
-            sample_mhc_param = model_without_ddp.net.blocks[0].mhc_attn.static_alpha
-            num_streams_in_model = sample_mhc_param.shape[0]
-            print("\n" + "★"*50)
-            print("[mHC ARCHITECTURE CHECK]")
-            print(f"-> Target Number of Streams (n) = {num_streams_in_model}")
-            print(f"-> Static Alpha Shape: {list(sample_mhc_param.shape)}")
-        except Exception as e:
-            print(f"\n[WARNING] Could not extract mHC streams info: {e}\n")
-
-    if wandb.run is not None:
-        wandb.config.update({"n_params_millions": n_params / 1e6, "finetune_mode": finetune_freeze}, allow_val_change=True)
+    print(f"Number of trainable parameters: {n_params/1e6:.6f}M")
 
     pools = {
-        'mHC_Muon':       {'params': [], 'opt': 'Muon_mHC',  'muon': True,  'decay': False, 'lr': args.muon_lr},
-        'mHC_AdamW_Dec':  {'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': True,  'lr': args.lr},
-        'mHC_AdamW_NoDec':{'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': False, 'lr': args.lr},
-        
-        'Condition_AdamW_Dec':  {'params': [], 'opt': 'AdamW_Cond', 'muon': False, 'decay': True,  'lr': args.lr},
-        'Condition_AdamW_NoDec':{'params': [], 'opt': 'AdamW_Cond', 'muon': False, 'decay': False, 'lr': args.lr},
-
-        'LongRes_AdamW_Dec':  {'params': [], 'opt': 'AdamW_LRC', 'muon': False, 'decay': True,  'lr': args.lr},
-        'LongRes_AdamW_NoDec':{'params': [], 'opt': 'AdamW_LRC', 'muon': False, 'decay': False, 'lr': args.lr},
-
-        'LoRA_AdamW_Dec':  {'params': [], 'opt': 'AdamW_LoRA', 'muon': False, 'decay': True,  'lr': args.lr},
-        'LoRA_AdamW_NoDec':{'params': [], 'opt': 'AdamW_LoRA', 'muon': False, 'decay': False, 'lr': args.lr},
-
-        'JiT_Muon':       {'params': [], 'opt': 'Muon_JiT',  'muon': True,  'decay': False, 'lr': args.jit_muon_lr},
-        'JiT_AdamW_Dec':  {'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': True,  'lr': args.jit_lr},
-        'JiT_AdamW_NoDec':{'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': False, 'lr': args.jit_lr},
+        'mHC_Muon': {'params': [], 'opt': 'Muon_mHC', 'muon': True, 'decay': False, 'lr': args.muon_lr},
+        'mHC_AdamW_Dec': {'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': True, 'lr': args.lr},
+        'mHC_AdamW_NoDec': {'params': [], 'opt': 'AdamW_mHC', 'muon': False, 'decay': False, 'lr': args.lr},
+        'Condition_AdamW_Dec': {'params': [], 'opt': 'AdamW_Cond', 'muon': False, 'decay': True, 'lr': args.lr},
+        'Condition_AdamW_NoDec': {'params': [], 'opt': 'AdamW_Cond', 'muon': False, 'decay': False, 'lr': args.lr},
+        'LongRes_AdamW_Dec': {'params': [], 'opt': 'AdamW_LRC', 'muon': False, 'decay': True, 'lr': args.lr},
+        'LongRes_AdamW_NoDec': {'params': [], 'opt': 'AdamW_LRC', 'muon': False, 'decay': False, 'lr': args.lr},
+        'LoRA_AdamW_Dec': {'params': [], 'opt': 'AdamW_LoRA', 'muon': False, 'decay': True, 'lr': args.lr},
+        'LoRA_AdamW_NoDec': {'params': [], 'opt': 'AdamW_LoRA', 'muon': False, 'decay': False, 'lr': args.lr},
+        'JiT_Muon': {'params': [], 'opt': 'Muon_JiT', 'muon': True, 'decay': False, 'lr': args.jit_muon_lr},
+        'JiT_AdamW_Dec': {'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': True, 'lr': args.jit_lr},
+        'JiT_AdamW_NoDec': {'params': [], 'opt': 'AdamW_JiT', 'muon': False, 'decay': False, 'lr': args.jit_lr},
     }
 
-    if global_rank == 0:
-        print("\n" + "="*100)
-        print(f"{'PARAMETER NAME':<60} | {'POOL':<15} | {'LR':<10} | {'SIZE'}")
-        print("-" * 100)
-
     for name, param in model_without_ddp.named_parameters():
-        if not param.requires_grad:
-            continue
-        
+        if not param.requires_grad: continue
         is_mhc = ('.mhc_attn.' in name or '.mhc_mlp.' in name)
         is_condition = is_mhc and ('alpha_modulation' in name or 'beta_modulation' in name)
         is_long_res = getattr(args, 'use_long_res', False) and '.long_res.' in name
         is_lora = ('lora_A' in name or 'lora_B' in name)
-        
         is_matrix = param.ndim >= 2
         is_logit_or_gate = any(k in name for k in ['static_alpha', 'static_beta'])
         is_norm = 'norm' in name
         is_emb = 'embedding_table' in name
-        
         can_muon = is_matrix and not is_logit_or_gate and not is_norm and not is_emb and not is_condition
         no_decay = any(k in name for k in ['bias', 'norm', '_scale', 'static_alpha', 'static_beta', 'pos_embed', 'posemb', 'lora_B'])
 
-        if is_condition:
-            if no_decay:
-                pool_key = 'Condition_AdamW_NoDec'
-            else:
-                pool_key = 'Condition_AdamW_Dec'
-        elif is_long_res:
-            if no_decay:
-                pool_key = 'LongRes_AdamW_NoDec'
-            else:
-                pool_key = 'LongRes_AdamW_Dec'
+        if is_condition: pool_key = 'Condition_AdamW_NoDec' if no_decay else 'Condition_AdamW_Dec'
+        elif is_long_res: pool_key = 'LongRes_AdamW_NoDec' if no_decay else 'LongRes_AdamW_Dec'
         elif is_mhc:
-            if args.use_muon and can_muon:
-                pool_key = 'mHC_Muon'
-            elif no_decay:
-                pool_key = 'mHC_AdamW_NoDec'
-            else:
-                pool_key = 'mHC_AdamW_Dec'
-        elif is_lora:
-            if no_decay:
-                pool_key = 'LoRA_AdamW_NoDec'
-            else:
-                pool_key = 'LoRA_AdamW_Dec'
+            if args.use_muon and can_muon: pool_key = 'mHC_Muon'
+            else: pool_key = 'mHC_AdamW_NoDec' if no_decay else 'mHC_AdamW_Dec'
+        elif is_lora: pool_key = 'LoRA_AdamW_NoDec' if no_decay else 'LoRA_AdamW_Dec'
         else:
-            if args.jit_use_muon and can_muon:
-                pool_key = 'JiT_Muon'
-            elif no_decay:
-                pool_key = 'JiT_AdamW_NoDec'
-            else:
-                pool_key = 'JiT_AdamW_Dec'
-
+            if args.jit_use_muon and can_muon: pool_key = 'JiT_Muon'
+            else: pool_key = 'JiT_AdamW_NoDec' if no_decay else 'JiT_AdamW_Dec'
         pools[pool_key]['params'].append(param)
-        
-        if global_rank == 0:
-            p_size = f"{param.numel()/1e6:.2f}M"
-            print(f"{name[4:64]:<60} | {pool_key:<15} | {pools[pool_key]['lr']:.2e} | {p_size}")
 
     optimizers = []
-
     adamw_groups = [
-        {'params': pools['mHC_AdamW_Dec']['params'],   'lr': args.lr, 'weight_decay': args.weight_decay},
+        {'params': pools['mHC_AdamW_Dec']['params'], 'lr': args.lr, 'weight_decay': args.weight_decay},
         {'params': pools['mHC_AdamW_NoDec']['params'], 'lr': args.lr, 'weight_decay': 0.0},
-        
-        {'params': pools['Condition_AdamW_Dec']['params'],   'lr': args.lr, 'weight_decay': args.weight_decay},
+        {'params': pools['Condition_AdamW_Dec']['params'], 'lr': args.lr, 'weight_decay': args.weight_decay},
         {'params': pools['Condition_AdamW_NoDec']['params'], 'lr': args.lr, 'weight_decay': 0.0},
-        {'params': pools['LongRes_AdamW_Dec']['params'],   'lr': args.lr, 'weight_decay': args.weight_decay},
+        {'params': pools['LongRes_AdamW_Dec']['params'], 'lr': args.lr, 'weight_decay': args.weight_decay},
         {'params': pools['LongRes_AdamW_NoDec']['params'], 'lr': args.lr, 'weight_decay': 0.0},
-
-        {'params': pools['LoRA_AdamW_Dec']['params'],  'lr': args.lr, 'weight_decay': args.weight_decay},
-        {'params': pools['LoRA_AdamW_NoDec']['params'],'lr': args.lr, 'weight_decay': 0.0},
+        {'params': pools['LoRA_AdamW_Dec']['params'], 'lr': args.lr, 'weight_decay': args.weight_decay},
+        {'params': pools['LoRA_AdamW_NoDec']['params'], 'lr': args.lr, 'weight_decay': 0.0},
     ]
     if len(pools['JiT_AdamW_Dec']['params']) + len(pools['JiT_AdamW_NoDec']['params']) > 0:
         adamw_groups.extend([
-            {'params': pools['JiT_AdamW_Dec']['params'],   'lr': args.jit_lr, 'weight_decay': args.weight_decay},
+            {'params': pools['JiT_AdamW_Dec']['params'], 'lr': args.jit_lr, 'weight_decay': args.weight_decay},
             {'params': pools['JiT_AdamW_NoDec']['params'], 'lr': args.jit_lr, 'weight_decay': 0.0},
         ])
-    
-    if any(len(g['params']) > 0 for g in adamw_groups):
-        optimizers.append(torch.optim.AdamW(adamw_groups, betas=(0.9, 0.95)))
-
-    if len(pools['mHC_Muon']['params']) > 0:
-        optimizers.append(Muon(pools['mHC_Muon']['params'], lr=args.muon_lr, momentum=args.muon_momentum))
-
-    if len(pools['JiT_Muon']['params']) > 0:
-        optimizers.append(Muon(pools['JiT_Muon']['params'], lr=args.jit_muon_lr, momentum=args.muon_momentum))
-
+    if any(len(g['params']) > 0 for g in adamw_groups): optimizers.append(torch.optim.AdamW(adamw_groups, betas=(0.9, 0.95)))
+    if len(pools['mHC_Muon']['params']) > 0: optimizers.append(Muon(pools['mHC_Muon']['params'], lr=args.muon_lr, momentum=args.muon_momentum))
+    if len(pools['JiT_Muon']['params']) > 0: optimizers.append(Muon(pools['JiT_Muon']['params'], lr=args.jit_muon_lr, momentum=args.muon_momentum))
     optimizer = optimizers
 
-    if global_rank == 0:
-        print("-" * 100)
-        print(f"{'OPTIMIZER POOL':<20} | {'COUNT':<10} | {'TOTAL PARAMS':<15} | {'LEARNING RATE'}")
-        for k, v in pools.items():
-            count = len(v['params'])
-            total = sum(p.numel() for p in v['params']) / 1e6
-            if count > 0:
-                print(f"{k:<20} | {count:<10} | {total:>10.2f} M   | {v['lr']:.2e}")
-        print("="*100 + "\n")
-    
-    if global_rank == 0:
-        has_checkpoint_obj = 'checkpoint' in locals()
-        print(f"\n[STEP 4 DEBUG] Checking checkpoint compatibility...")
-
     if checkpoint_path and os.path.exists(checkpoint_path) and 'checkpoint' in locals():
-        if 'epoch' in checkpoint:
-            args.start_epoch = checkpoint.get('epoch', 0) + 1
-            print(f"✓ Resuming from epoch {args.start_epoch}")
-            
-        if getattr(args, 'evaluate_gen', False):
-            print("! [Evaluation Mode] Skipping optimizer restore to avoid structural conflicts.")
-        elif 'optimizer' in checkpoint:
+        if 'epoch' in checkpoint: args.start_epoch = checkpoint.get('epoch', 0) + 1
+        if not getattr(args, 'evaluate_gen', False) and 'optimizer' in checkpoint:
             local_optimizers = optimizer if isinstance(optimizer, list) else [optimizer]
-            ckpt_optimizer_states = checkpoint['optimizer'] if isinstance(checkpoint['optimizer'] , list) else [checkpoint['optimizer']]
-            
-            print(f"Attempting to match {len(local_optimizers)} local optimizers with {len(ckpt_optimizer_states)} states from checkpoint...")
-
+            ckpt_optimizer_states = checkpoint['optimizer'] if isinstance(checkpoint['optimizer'], list) else [checkpoint['optimizer']]
             for i, local_opt in enumerate(local_optimizers):
-                local_group_count = len(local_opt.param_groups)
-                matched = False
-                
-                for state_idx, state_dict in enumerate(ckpt_optimizer_states):
-                    ckpt_group_count = len(state_dict['param_groups'])
-                    
-                    if local_group_count == ckpt_group_count:
-                        try:
-                            local_opt.load_state_dict(state_dict)
-                            print(f"  ✓ Matched & Loaded: Local Opt {i} <-> Ckpt State {state_idx} (Groups: {local_group_count})")
-                            matched = True
-                            break 
-                        except Exception as e:
-                            continue 
-
-                if not matched:
-                    print(f"  ! Warning: Could not find a matching state for Local Opt {i} (Groups: {local_group_count}). Starting fresh.")
-        
+                for state_dict in ckpt_optimizer_states:
+                    if len(local_opt.param_groups) == len(state_dict['param_groups']):
+                        local_opt.load_state_dict(state_dict)
+                        break
         del checkpoint
-        if global_rank == 0: print("✓ Checkpoint handling complete.\n")
-    
+
     if args.evaluate_gen:
-        print("Evaluating checkpoint at {} epoch".format(args.start_epoch))
         with torch.random.fork_rng():
             torch.manual_seed(seed)
-            with torch.no_grad():
-                evaluate(model_without_ddp, args, 0, batch_size=args.gen_bsz, log_writer=log_writer)
+            with torch.no_grad(): evaluate(model_without_ddp, args, 0, batch_size=args.gen_bsz, log_writer=log_writer)
         return
 
     best_fid = float('inf')
+    if 'checkpoint' in locals() and checkpoint is not None: best_fid = checkpoint.get('best_fid', float('inf'))
     
-    if 'checkpoint' in locals() and checkpoint is not None:
-        best_fid = checkpoint.get('best_fid', float('inf'))
-        if global_rank == 0:
-            print(f"DEBUG: Resumed best_fid: {best_fid}")
-    
-    print(f"Start training for {args.epochs} epochs")
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
-        if args.distributed:
-            data_loader_train.sampler.set_epoch(epoch)
-
+        if args.distributed: data_loader_train.sampler.set_epoch(epoch)
         train_one_epoch(model, model_without_ddp, data_loader_train, optimizer, device, epoch, log_writer=log_writer, args=args)
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
-            misc.save_model(
-                args=args,
-                model_without_ddp=model_without_ddp,
-                optimizer=optimizer,
-                epoch=epoch,
-                epoch_name="last",
-                best_fid=best_fid  
-            )
-
+            misc.save_model(args=args, model_without_ddp=model_without_ddp, optimizer=optimizer, epoch=epoch, epoch_name="last", best_fid=best_fid)
             if global_rank == 0 and args.use_wandb and args.wandb_log_model:
+                # 这里的路径必须和 misc.save_model 保存的路径一致，通常是 checkpoint-last.pth
                 checkpoint_path = os.path.join(args.output_dir, "checkpoint-last.pth")
                 
                 if os.path.exists(checkpoint_path):
+                    # 使用 wandb.save 会自动覆盖云端的旧文件，只保留最新的一份
+                    # policy="live" 表示文件一更新就上传
                     wandb.save(checkpoint_path, base_path=args.output_dir, policy="live")
                     print(f">>> Successfully synced {checkpoint_path} to W&B at epoch {epoch}")  
 
@@ -651,16 +397,21 @@ def main(args):
                 best_fid=best_fid
             )
 
+        # Perform online evaluation at specified intervals
         if args.online_eval and (epoch % args.eval_freq == 0 or epoch + 1 == args.epochs):
             torch.cuda.empty_cache()
             
+            # [关键修改]：接收 evaluate 函数返回的 FID
             with torch.no_grad():
                 current_fid = evaluate(
                     model_without_ddp, args, epoch, 
                     batch_size=args.gen_bsz, log_writer=log_writer
                 )
             
+            # --- [核心逻辑：更新最佳 FID 并保存模型] ---
+            # 必须只在主进程 Rank 0 执行，避免多卡写入同一个文件冲突
             if global_rank == 0:
+                # 只有当这次跑出来的 FID 真的变好了，才保存
                 if current_fid < best_fid:
                     best_fid = current_fid
                     print(f"\n" + "★"*60)

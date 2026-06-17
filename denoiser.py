@@ -1,7 +1,5 @@
 import torch
 import torch.nn as nn
-# from model_jit_finetune import JiT_models
-# from model_jit_ft_condition_t import JiT_models
 from model import JiT_models
 import copy
 
@@ -94,7 +92,7 @@ class Denoiser(nn.Module):
             t = timesteps[i]
             t_next = timesteps[i + 1]
             z = stepper(z, t, t_next, labels)
-            # Save snapshots after first and middle step
+            # Save snapshots at 1st and middle steps
             if i == 0:
                 self.mhc_snapshot_first = self._get_complete_step_snapshot()
             if i == mid_step:
