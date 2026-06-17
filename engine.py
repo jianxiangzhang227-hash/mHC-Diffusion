@@ -27,17 +27,11 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 def hsic_linear_gpu(x, y):
-    """在当前设备(GPU)计算线性 HSIC"""
-    # 1. 样本中心化
     x = x - x.mean(dim=0, keepdim=True)
     y = y - y.mean(dim=0, keepdim=True)
-    # 2. 计算 ||X^T * Y||_F^2
-    # 这是一个 D x D 的小矩阵计算 (e.g., 1280x1280), 非常快
     return torch.linalg.norm(x.t() @ y, ord='fro').pow(2)
 
 def cka_linear_gpu(x, y):
-    """全 GPU 逻辑的 CKA 计算"""
-    # 确保是 float32 保证精度
     x, y = x.to(torch.float32), y.to(torch.float32)
     h_xy = hsic_linear_gpu(x, y)
     h_xx = hsic_linear_gpu(x, x)
@@ -47,7 +41,6 @@ def cka_linear_gpu(x, y):
 def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
     if wandb.run is None: return
     
-    # 获取动态前缀
     mode_suffix = "_static" if getattr(args, 'train_static_only', False) else ("_dynamic" if getattr(args, 'train_dynamic_only', False) else "")
     folder_prefix = f"CKA_Analysis{mode_suffix}"
     
@@ -59,27 +52,22 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
         num_layers = len(blocks)
         base_seq_len = (m.net.input_size // m.net.patch_size) ** 2
         
-        # 探测基础架构信息
         sample_mhc = blocks[0].mhc_attn
         n_streams = sample_mhc.num_residual_streams
         n_fracs = getattr(sample_mhc, 'num_fracs', 1)
         micro_count = n_streams * n_fracs
 
-        # 存储特征：这些张量将保留在 GPU 上
-        macro_features = [] # 预期形状: [S, N, D]
-        micro_features = [] # 预期形状: [SF, N, Sub_D]
+        macro_features = [] 
+        micro_features = [] 
         
         for b_idx in range(num_layers):
             mhc_layer = blocks[b_idx].mhc_attn
-            # 关键：保留在 GPU，仅转换精度为 float32 保证 CKA 稳定性
             f_raw = mhc_layer.last_full_residuals.to(torch.float32) 
             
-            # Debug 确定的形状: [B, L, S, F, Sub_D]
             b_size, l_size, s_size, f_size, sub_d = f_raw.shape
             
             f_macro_4d = f_raw.reshape(b_size, l_size, s_size, f_size * sub_d)
             
-            # 序列截断 (处理 In-context)
             if l_size > base_seq_len:
                 f_macro_4d = f_macro_4d[:, -base_seq_len:, :, :]
                 f_micro_raw = f_raw[:, -base_seq_len:, :, :, :]
@@ -90,44 +78,32 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
             
             n_samples = b_size * current_l
 
-            # 整理为 [S, (B*L), D] 并保存在列表（仍在 GPU）
             macro_features.append(f_macro_4d.permute(2, 0, 1, 3).reshape(s_size, n_samples, -1))
             
             f_micro = f_micro_raw.permute(2, 3, 0, 1, 4).reshape(s_size * f_size, n_samples, sub_d)
             micro_features.append(f_micro)
 
-        # 获取当前运行的 GPU 设备
         device = macro_features[0].device
-
-        # =====================================================================
-        # 1. 核心计算：层间 CKA (基于 Macro 特征) - 全 GPU 执行
-        # =====================================================================
         cka_merged_gpu = torch.zeros((num_layers, num_layers), device=device)
         cka_concat_gpu = torch.zeros((num_layers, num_layers), device=device)
 
         with torch.no_grad():
             for i in range(num_layers):
                 for j in range(i, num_layers):
-                    # 融合视角: 所有的流取平均
                     fi_m, fj_m = macro_features[i].mean(dim=0), macro_features[j].mean(dim=0)
                     sim_m = cka_linear_gpu(fi_m, fj_m)
                     cka_merged_gpu[i, j] = cka_merged_gpu[j, i] = sim_m
 
-                    # 拓宽视角: 所有的流横向拼接
-                    # [S, N, D] -> [N, S*D]
                     fi_c = macro_features[i].permute(1, 0, 2).reshape(n_samples, -1)
                     fj_c = macro_features[j].permute(1, 0, 2).reshape(n_samples, -1)
                     sim_c = cka_linear_gpu(fi_c, fj_c)
                     cka_concat_gpu[i, j] = cka_concat_gpu[j, i] = sim_c
 
-        # =====================================================================
-        # 2. 核心计算：解耦 CKA - 全 GPU 执行
-        # =====================================================================
+
         macro_intra_mats = []
         micro_intra_mats = []
         
         with torch.no_grad():
-            # 宏观流解耦 (S x S)
             if n_streams > 1:
                 for i in range(num_layers):
                     s_sim_gpu = torch.zeros((n_streams, n_streams), device=device)
@@ -137,7 +113,6 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
                             s_sim_gpu[s1, s2] = s_sim_gpu[s2, s1] = sim_s
                     macro_intra_mats.append(s_sim_gpu.cpu().numpy())
             
-            # 微观切片解耦 (SF x SF)
             if n_fracs > 1:
                 for i in range(num_layers):
                     m_sim_gpu = torch.zeros((micro_count, micro_count), device=device)
@@ -147,22 +122,15 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
                             m_sim_gpu[m1, m2] = m_sim_gpu[m2, m1] = sim_m
                     micro_intra_mats.append(m_sim_gpu.cpu().numpy())
 
-        # 将层间结果挪回 CPU
         cka_merged_np = cka_merged_gpu.cpu().numpy()
         cka_concat_np = cka_concat_gpu.cpu().numpy()
-
-        # =====================================================================
-        # 3. 绘图与上传 (针对 40层 深层网络 + 4位小数 极度优化)
-        # =====================================================================
         log_dict = {}
         
         fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(32, 14)) 
         
-        # 统一的热力图参数配置
         heatmap_kws = {
             "vmin": 0, "vmax": 1, 
             "annot": True, "fmt": ".4f", 
-            # 核心：字号必须极小，使用 5 或 4
             "annot_kws": {"size": 5, "weight": "normal"}, 
             "square": True, 
             "cbar_kws": {"shrink": 0.8}
@@ -174,7 +142,6 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
         sns.heatmap(cka_concat_np, cmap="viridis", ax=ax2, **heatmap_kws)
         ax2.set_title("Inter-layer Similarity: Concatenated Macro Streams", fontsize=18)
         
-        # 优化坐标轴刻度字体，防止层数序号(0-39)挤在一起
         for ax in [ax1, ax2]:
             ax.set_xticks(ax.get_xticks())
             ax.set_yticks(ax.get_yticks())
@@ -182,21 +149,18 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
             ax.set_yticklabels(ax.get_yticklabels(), rotation=0, fontsize=8)
         
         fig_inter.suptitle(f"CKA Macro Analysis - {step_tag} Step - Epoch {epoch}", fontsize=24, y=0.96)
-        
-        # 必须使用高 DPI 保存，否则大画布会糊掉
+
         buf_inter = io.BytesIO()
         fig_inter.savefig(buf_inter, format='png', bbox_inches='tight', dpi=200)
         buf_inter.seek(0)
         log_dict[f"{folder_prefix}/{step_tag}_step/Inter_Layer_Comparison"] = wandb.Image(Image.open(buf_inter))
 
         if macro_intra_mats:
-            # 40 个子图，建议排版为 5 列 x 8 行，充分利用空间
             cols = 5
             rows = (num_layers + cols - 1) // cols
             fig_macro, axes = plt.subplots(rows, cols, figsize=(7*cols, 6*rows))
             axes = axes.flatten()
             for k in range(num_layers):
-                # 这里的矩阵一般是 4x4 或类似小尺寸，所以字号可以大一点 (9)
                 sns.heatmap(macro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 9}, 
                             cmap="coolwarm", ax=axes[k], vmin=0, vmax=1, square=True, cbar=False)
                 axes[k].set_title(f"Layer {k} Macro-Stream Sim", fontsize=14)
@@ -212,11 +176,9 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
         if micro_intra_mats:
             cols = 5
             rows = (num_layers + cols - 1) // cols
-            # SF 矩阵通常更大 (例如 16x16)，所以子图画布需要更大
             fig_micro, axes = plt.subplots(rows, cols, figsize=(9*cols, 8*rows))
             axes = axes.flatten()
             for k in range(num_layers):
-                # 16x16 的格子，4位小数，字号设为 5 或 6
                 sns.heatmap(micro_intra_mats[k], annot=True, fmt=".4f", annot_kws={"size": 5}, 
                             cmap="YlGnBu", ax=axes[k], vmin=0, vmax=1, square=True, cbar=False)
                 axes[k].set_title(f"Layer {k} Micro-Fraction Sim", fontsize=14)
@@ -225,51 +187,40 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
             plt.tight_layout(rect=[0, 0.03, 1, 0.96])
             
             buf_micro = io.BytesIO()
-            fig_micro.savefig(buf_micro, format='png', dpi=200) # 这里也需要高 DPI
+            fig_micro.savefig(buf_micro, format='png', dpi=200) 
             buf_micro.seek(0)
             log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_MICRO"] = wandb.Image(Image.open(buf_micro))
 
-        # 统一上传并清理
         wandb.log(log_dict)
         plt.close('all') 
         print(f">>> [WANDB] GPU-Accelerated Dual-Level CKA Analysis for {step_tag} uploaded.")
 
     except Exception as e:
         print(f"[WANDB CKA ERROR] Critical failure: {e}")
-def log_stream_features_to_wandb(model, epoch, args, layer_idx=10, step_tag="last"): # <--- 增加 step_tag 参数
+def log_stream_features_to_wandb(model, epoch, args, layer_idx=10, step_tag="last"): 
     if wandb.run is None: return
     
     mode_suffix = "_static" if getattr(args, 'train_static_only', False) else ("_dynamic" if getattr(args, 'train_dynamic_only', False) else "")
-    
-    # 路径格式：Features_static/first_step/Layer_10
     folder_name = f"Features{mode_suffix}/{step_tag}_step"
-    # ----------------------------
-    
+
     print(f">>> [WANDB] Extracting full stream features from Layer {layer_idx} at {step_tag} step...")
     
     try:
-        # 1. 抓取数据并精确重塑
         m = model.module if hasattr(model, 'module') else model
         target_mhc = m.net.blocks[layer_idx].mhc_attn
         if not hasattr(target_mhc, 'last_input_residuals'): 
             print(f"    [SKIP] Layer {layer_idx} has no last_input_residuals.")
             return
-        
-        # 确保从 GPU 抓取并转为 float
         raw_res = target_mhc.last_input_residuals.detach().cpu().float()
-        
-        # 处理多流数据 [B, L, S, ...] -> [S, L, D]
-        # 注意：这里保持你原本的 reshape 逻辑，只在第一张图（Batch 0）上做展示
-        res_permuted = raw_res.permute(0, 2, 1, 3) # [B, S, L, D]
+
+        res_permuted = raw_res.permute(0, 2, 1, 3) 
         streams_data = res_permuted[0].numpy()
 
         n_streams, seq_len, hidden_dim = streams_data.shape
         print(f"    -> Extracted Shape: {streams_data.shape} (S, L, D)")
 
-        # 2. 绘制图表
         fig, axes = plt.subplots(nrows=n_streams, ncols=1, figsize=(20, 4 * n_streams), 
                                  gridspec_kw={'hspace': 0.4})
-        # 标题加入 step_tag 信息
         fig.suptitle(f"Layer {layer_idx} Input Streams ({step_tag}) - Epoch {epoch}", fontsize=24)
         
         global_vmax = np.percentile(np.abs(streams_data), 99.5)
@@ -286,30 +237,26 @@ def log_stream_features_to_wandb(model, epoch, args, layer_idx=10, step_tag="las
         
         ax.set_xlabel("Feature Dimension")
         
-        # 3. 将图像渲染为内存对象
         png_buf = io.BytesIO()
         plt.savefig(png_buf, format='png', dpi=100, bbox_inches='tight') 
         png_buf.seek(0)
         
-        # 4. 上传到 WandB
-        # 这里的 Key 加入了 step_tag，防止不同阶段的图片在网页端互相覆盖
         wandb.log({
             f"{folder_name}/Layer_{layer_idx}": wandb.Image(Image.open(png_buf), caption=f"Epoch {epoch} - {step_tag}"),
             "epoch": epoch
         })
-        
-        # 将原始数据保存为 .npy 文件 (文件名也加入 step_tag 防止冲突)
+
         npy_filename = f"layer_{layer_idx}_{step_tag}_features_raw.npy"
         np.save(npy_filename, streams_data)
         wandb.save(npy_filename, policy="now")
         
-        plt.close(fig) # 释放内存
+        plt.close(fig) 
         print(f">>> [WANDB] {step_tag} step Feature log uploaded.")
         
     except Exception as e:
         print(f"[WANDB ERROR] Feature log failed: {e}")
     finally:
-        # 清理本地临时文件
+
         if 'npy_filename' in locals() and os.path.exists(npy_filename): 
             os.remove(npy_filename)
 
@@ -327,28 +274,17 @@ def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"
         m = model.module if hasattr(model, 'module') else model
         blocks = m.net.blocks
         num_layers = len(blocks)
-        
-        # 核心尺寸配置：4位小数需要 55-60 像素宽度
         cell_size = 58  
         gap_m = 60      
-        
-        # 动态获取当前模型的形状
         sample_mhc = blocks[0].mhc_attn
         n_streams = sample_mhc.num_residual_streams
         n_fracs = getattr(sample_mhc, 'num_fracs', 1)
         sf_dim = n_streams * n_fracs 
-        
-        # 单张图（只有一组 3x3）的宽度计算
-        # col0: n_fracs * 1, col1: sf_dim, col2: sf_dim
-        # 注意：H_res 矩阵是 sf_dim x sf_dim，它是最宽的
         group_w = (sf_dim * 2 + n_fracs) * cell_size + gap_m * 4
-        img_w = group_w + 150 # 留出左侧 Layer 标签空间
-        
-        # 每一层的高度：容纳 3 行矩阵，每行矩阵最高 sf_dim
+        img_w = group_w + 150 
         layer_h = (sf_dim * 3) * cell_size + gap_m * 4
         total_h = layer_h * num_layers + 180
 
-        # 尝试加载字体
         try:
             font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 10)
             font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 22)
@@ -356,8 +292,6 @@ def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"
         except:
             font = ImageFont.load_default()
             font_title = font_sub = font
-
-        # 分两次生成：一次 Attention，一次 MLP
         mhc_types = [("Attention", "mhc_attn", (0, 100, 255)), ("MLP", "mhc_mlp", (255, 50, 50))]
         
         for type_name, attr_name, theme_color in mhc_types:
@@ -366,20 +300,14 @@ def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"
 
             mode_str = "EVAL" if is_eval else "TRAIN"
             draw.text((30, 30), f"mHC {type_name} Deep Analysis - {mode_str} - Epoch {epoch} [{step_tag}]", fill=(0,0,0), font=font_title)
-            
-            # 在顶部画出 3 列的标题
+
             col_titles = ["Static Base (Sigmoid/Sinkhorn)", "Dynamic Adjustment (scaled)", "Final Constrained Mapping"]
-            # 这里的坐标需要根据列宽动态计算
             
             for i, block in enumerate(blocks):
                 y_base = 130 + i * layer_h
                 mhc = getattr(block, attr_name)
-                
-                # 层数标签
-                draw.text((15, y_base + (sf_dim * cell_size)), f"L{i}", fill=(0,0,0), font=font_title)
 
-                # 构造当前模块的 3x3 矩阵阵列
-                # Row 0: H_pre, Row 1: H_res, Row 2: H_post
+                draw.text((15, y_base + (sf_dim * cell_size)), f"L{i}", fill=(0,0,0), font=font_title)
                 mats = [
                     [mhc.last_alpha_pre_static, mhc.last_dynamic_alpha_adj[:, :mhc.num_input_views_fracs], mhc.last_alpha_pre],
                     [mhc.last_alpha_residual_static, mhc.last_dynamic_alpha_adj[:, mhc.num_input_views_fracs:], mhc.last_alpha_residual],
@@ -388,11 +316,10 @@ def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"
 
                 row_labels = ["H_pre", "H_res", "H_post"]
 
-                current_x = 100 # 起始 X
+                current_x = 100 
                 for col in range(3):
                     max_cols_in_this_col = 0
-                    
-                    # 绘制列标题（仅在第一层画一次）
+
                     if i == 0:
                         draw.text((current_x, 90), col_titles[col], fill=theme_color, font=font_sub)
 
@@ -408,15 +335,14 @@ def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"
 
                         y_off = y_base + row * (sf_dim * cell_size + gap_m)
                         
-                        # 行标签（仅在第一列画一次）
+
                         if col == 0:
                             draw.text((current_x - 85, y_off + (r_count * cell_size)//2 - 10), row_labels[row], fill=(100,100,100), font=font_sub)
 
                         for r in range(r_count):
                             for c in range(c_count):
                                 v = float(mat[r, c])
-                                
-                                # 动态背景颜色
+                            
                                 if type_name == "Attention":
                                     color = (255 - int(min(abs(v)*255, 255)), 255, 255 - int(min(abs(v)*100, 255)))
                                 else:
@@ -431,7 +357,6 @@ def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"
                     
                     current_x += max_cols_in_this_col * cell_size + gap_m
 
-            # 保存并上传
             buf = io.BytesIO()
             canvas.save(buf, format='PNG')
             buf.seek(0)
@@ -533,20 +458,12 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             
             if isinstance(optimizer, list):
                 if len(optimizer) >= 2:
-                    # 模式：Muon + AdamW
-                    # 我们之前约定 Muon 永远在 index 0，AdamW 永远在末尾
                     wandb_log_dict['train_muon_lr'] = optimizer[0].param_groups[0]["lr"]
                     wandb_log_dict['train_adamw_lr'] = optimizer[-1].param_groups[0]["lr"]
                 else:
-                    # 模式：只有 1 个优化器（通常是 AdamW）
-                    # 此时它既是列表的第一个也是最后一个
                     wandb_log_dict['train_adamw_lr'] = optimizer[0].param_groups[0]["lr"]
             else:
-                # 兼容模式：非列表情况
                 wandb_log_dict['lr'] = optimizer.param_groups[0]["lr"]
-            # -------------------------------------
-            
-            # === Add mHC rank monitoring ===
             if misc.get_rank() == 0:
                 full_rank_count = 0
                 total_mhc = 0
@@ -568,18 +485,12 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
 
 
 def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
-    # ==============================================================
-    # [核心修复]：在函数开头初始化 fid。
-    # 这样即使 Rank 1, 2, 3 跳过了计算逻辑，也能正常 return，不会报错。
-    # ==============================================================
+
     fid = float('inf') 
-    # ==============================================================
     model_without_ddp.eval()
     world_size = misc.get_world_size()
     local_rank = misc.get_rank()
     num_steps = args.num_images // (batch_size * world_size) + 1
-
-    # Construct the folder name for saving generated images.
     save_folder = os.path.join(
         args.output_dir,
         "{}-steps{}-cfg{}-interval{}-{}-image{}-res{}".format(
@@ -622,9 +533,6 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
             sampled_images = model_without_ddp.generate(labels_gen)
 
-        # ==============================================================
-        # [关键新增]：在评测的第一个 Batch 结束后，保存 3x3 矩阵全景图
-        # ==============================================================
         if i == 0 and misc.get_rank() == 0:
             print(">>> [EVAL] Capturing mHC matrices: first / middle / last step snapshots...")
             m = model_without_ddp
@@ -637,25 +545,19 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
                 snapshot = getattr(m, snapshot_attr, None)
                 if snapshot is not None:
                     m._restore_mhc_matrices(snapshot)
-                    
-                    # 1. 可视化 Alpha/Beta 矩阵
+
                     log_mhc_matrices_to_wandb(m, epoch, args, is_eval=True, step_tag=step_tag)
-                    
-                    # 2. 绘制层间和流间 CKA 分析图
                     log_cka_deep_analysis(m, epoch, args, step_tag=step_tag)
-                    
                     log_stream_features_to_wandb(m, epoch, args, layer_idx=10, step_tag=step_tag) 
 
-            # 恢复成 last_step 状态（保持一致性）
             if hasattr(m, "mhc_snapshot_last") and m.mhc_snapshot_last is not None:
                 m._restore_mhc_matrices(m.mhc_snapshot_last)
 
             print(f">>> [EVAL] Extracting Deep Stream Features (Layer 10)...")
             log_stream_features_to_wandb(m, epoch, args, layer_idx=10)
-        # ==============================================================
+
         torch.distributed.barrier()
 
-        # denormalize images
         sampled_images = (sampled_images + 1) / 2
         sampled_images = sampled_images.detach().cpu()
 
@@ -724,23 +626,13 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
             shutil.rmtree(save_folder)
 
     torch.distributed.barrier()
-    # 2. 将 Rank 0 的 fid 广播给所有卡
-    # 2. 【核心修复】：获取当前进程的设备并同步 FID 数值
     if torch.distributed.is_initialized():
-        # 从模型参数中获取设备 (可能是 cuda:0, cuda:1 等)
-        curr_device = next(model_without_ddp.parameters()).device
-        
-        # 将 fid 转为张量进行广播
-        # 注意：Rank 0 手里是真实的数字，Rank 1-3 手里是初始化的 inf
-        fid_tensor = torch.tensor([fid], dtype=torch.float32, device=curr_device)
-        
-        # 将 Rank 0 的数据广播给所有人
-        torch.distributed.broadcast(fid_tensor, src=0)
-        
-        # 更新本地变量
-        fid = fid_tensor.item()
 
-    # 3. 打印最终同步后的结果（仅 Rank 0 打印即可）
+        curr_device = next(model_without_ddp.parameters()).device
+        fid_tensor = torch.tensor([fid], dtype=torch.float32, device=curr_device)
+
+        torch.distributed.broadcast(fid_tensor, src=0)
+        fid = fid_tensor.item()
     if misc.get_rank() == 0:
         print(f">>> [FINAL] Synchronized FID: {fid:.4f}")
     return fid

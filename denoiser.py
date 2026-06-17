@@ -139,9 +139,6 @@ class Denoiser(nn.Module):
     @torch.no_grad()
     def update_ema(self):
         source_params = list(self.parameters())
-        
-        # 优化：只对 requires_grad=True 的参数（即 mHC 参数）执行 EMA 计算
-        # 因为冻结的基础模型权重永远不更新，执行 EMA 是无意义的算力浪费
         for targ, src in zip(self.ema_params1, source_params):
             if src.requires_grad:
                 targ.detach().mul_(self.ema_decay1).add_(src, alpha=1 - self.ema_decay1)
@@ -155,7 +152,6 @@ class Denoiser(nn.Module):
         snapshot = {}
         for i, block in enumerate(self.net.blocks):
             for name, mhc in [("mhc_attn", block.mhc_attn), ("mhc_mlp", block.mhc_mlp)]:
-                # 必须包含这些属性
                 attrs = [
                     "last_alpha_pre_static", "last_dynamic_alpha_adj", "last_alpha_pre",
                     "last_alpha_residual_static", "last_alpha_residual", 

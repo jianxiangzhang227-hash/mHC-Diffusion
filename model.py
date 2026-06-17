@@ -1,6 +1,3 @@
-#---------------------------------------------------------
-# mHCv2 (with rank monitoring)
-#---------------------------------------------------------
 from __future__ import annotations
 from typing import Callable
 
@@ -99,18 +96,12 @@ def get_expand_reduce_stream_functions(
 
     if add_stream_embed or add_attn_pool_reduce_stream:
         assert exists(dim), '`dim` must be passed into get_init_and_expand_reduce_stream_functions for returning an expansion function with stream embeddings added'
-    # --- expand_fn使用StreamEmbed ---
-    # 功能：不仅复制流，还给每一条流贴上一个独特的“标签”。
-    # 原理：初始化一个 [S, D] 的可学习参数。输入 x [B, L, D] 先被复制成 [B, L, S, D]，
-    #      然后加上这个参数。这样 1 号流和 2 号流在进入 Block 之前，数值上就不再完全相同了。
+
     if add_stream_embed:
         expand_fn = StreamEmbed(num_streams, dim, expand_to_streams = True)
     else:
         expand_fn = Reduce('... d -> ... s d', 'repeat', s = num_streams)
-    # ---reduce_fn使用注意力  ---
-    # 功能：不再是盲目地把所有流加起来，而是通过注意力机制决定谁更重要。
-    # 原理：利用一个线性层对 S 条流计算注意力权重，
-    #      然后根据权重进行加权平均，将 [B, L, S, D] 压缩回 [B, L, D]。
+
     if add_attn_pool_reduce_stream:
         reduce_fn = AttentionPoolReduceStream(dim)
     else:
@@ -242,20 +233,16 @@ class ManifoldConstrainedHyperConnections(Module):
         use_triton_sinkhorn = False,
         finetune_mode = False,
         fix_hres_identity = False,
-        # === [新增] 混合方案参数 (Alpha & Beta) ===
         use_hybrid_alpha = True,
 
-        hybrid_alpha_pre_weight = 0.01,      # [新增] 专门给 alpha_pre 的权重
-        hybrid_alpha_residual_weight = 0.01, # [新增] 专门给 alpha_residual 的权重
-        use_hybrid_beta = True,          # [新增] 是否使用 Beta 混合方案
-        hybrid_beta_weight = 0.01,        # [新增] 局部 beta 的权重
+        hybrid_alpha_pre_weight = 0.01,      # 专门给 alpha_pre 的权重
+        hybrid_alpha_residual_weight = 0.01, #专门给 alpha_residual 的权重
+        use_hybrid_beta = True,          # 是否使用 Beta 混合方案
+        hybrid_beta_weight = 0.01,        # 专门给 beta 的权重
         condition_dim = None,
     ):
         super().__init__()
-        
-        # =====================================================================
-        # [快照缓冲区声明]
-        # =====================================================================
+
         self.last_alpha_pre_static = None
         self.last_alpha_residual_static = None
         self.last_dynamic_alpha_adj = None
@@ -265,19 +252,16 @@ class ManifoldConstrainedHyperConnections(Module):
             self.last_beta_post_static = None
             self.last_dynamic_beta_adj = None
             self.last_beta_post = None
-        # =====================================================================
-        
+
         self.branch = branch
         self.finetune_mode = finetune_mode
         self.fix_hres_identity = fix_hres_identity
-        
-        # === [混合方案配置] ===
         self.use_hybrid_alpha = use_hybrid_alpha
         self.use_hybrid_beta = use_hybrid_beta
         self.hybrid_beta_weight = hybrid_beta_weight
         self.condition_dim = condition_dim
-        self.hybrid_alpha_pre_weight = hybrid_alpha_pre_weight           # [修正]
-        self.hybrid_alpha_residual_weight = hybrid_alpha_residual_weight # [修正]
+        self.hybrid_alpha_pre_weight = hybrid_alpha_pre_weight          
+        self.hybrid_alpha_residual_weight = hybrid_alpha_residual_weight 
         assert num_fracs >= 1
         self.num_fracs = num_fracs
         self.has_fracs = num_fracs > 1
@@ -311,7 +295,6 @@ class ManifoldConstrainedHyperConnections(Module):
         self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-2)
         self.residual_scale = nn.Parameter(torch.ones(1) * 1e-2)
         
-        # === [新增] 全局 Alpha 调制 MLP ===
         if self.use_hybrid_alpha and exists(condition_dim):
             self.alpha_modulation = nn.Sequential(
                 nn.SiLU(),
@@ -329,7 +312,6 @@ class ManifoldConstrainedHyperConnections(Module):
             self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, num_fracs))
             self.h_post_scale = nn.Parameter(torch.ones(()) * 1e-2)
             
-            # === [新增] 全局 Beta 调制 MLP ===
             if self.use_hybrid_beta and exists(condition_dim):
                 self.beta_modulation = nn.Sequential(
                     nn.SiLU(),
@@ -1054,12 +1036,9 @@ class JiT(nn.Module):
             if self.use_long_res and i < n_lrc:
                 early_feats.append(x.mean(dim=-2))
 
-        # 4. 循环结束后，切片还原 (移除 In-context tokens)
         if self.in_context_len > 0:
             x = x[:, self.in_context_len:]
 
-        # === 核心修改：收缩流 ===
-        # [(B*S), L, D] -> [B, L, D] (Sum reduction by default in mHCv2)
         x = self.reduce_fn(x)
 
         x = self.final_layer(x, c)

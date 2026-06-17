@@ -17,21 +17,18 @@ import util.misc as misc
 import copy
 from engine import train_one_epoch, evaluate
 
-from denoiser import Denoiser   # 修改为 v2 版本
+from denoiser import Denoiser   
 import zipfile
 import io
-from torch.utils.data import Dataset # 你的代码片段里有这个
+from torch.utils.data import Dataset 
 from muon import Muon
-# 增加这一行
 from peft import LoraConfig, get_peft_model
-# 添加wandb支持
 try:
     import wandb
     WANDB_AVAILABLE = True
 except ImportError:
     WANDB_AVAILABLE = False
     print("Warning: wandb not available. Install with: pip install wandb")
-# --- 核心修复：防止编译优化器对 LoRA 缩放标量报错 ---
 import torch._inductor.config as inductor_config
 inductor_config.pattern_matcher = False
 def get_args_parser():
@@ -379,12 +376,9 @@ def main(args):
         if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
             misc.save_model(args=args, model_without_ddp=model_without_ddp, optimizer=optimizer, epoch=epoch, epoch_name="last", best_fid=best_fid)
             if global_rank == 0 and args.use_wandb and args.wandb_log_model:
-                # 这里的路径必须和 misc.save_model 保存的路径一致，通常是 checkpoint-last.pth
                 checkpoint_path = os.path.join(args.output_dir, "checkpoint-last.pth")
                 
                 if os.path.exists(checkpoint_path):
-                    # 使用 wandb.save 会自动覆盖云端的旧文件，只保留最新的一份
-                    # policy="live" 表示文件一更新就上传
                     wandb.save(checkpoint_path, base_path=args.output_dir, policy="live")
                     print(f">>> Successfully synced {checkpoint_path} to W&B at epoch {epoch}")  
 
@@ -400,18 +394,13 @@ def main(args):
         # Perform online evaluation at specified intervals
         if args.online_eval and (epoch % args.eval_freq == 0 or epoch + 1 == args.epochs):
             torch.cuda.empty_cache()
-            
-            # [关键修改]：接收 evaluate 函数返回的 FID
+        
             with torch.no_grad():
                 current_fid = evaluate(
                     model_without_ddp, args, epoch, 
                     batch_size=args.gen_bsz, log_writer=log_writer
                 )
-            
-            # --- [核心逻辑：更新最佳 FID 并保存模型] ---
-            # 必须只在主进程 Rank 0 执行，避免多卡写入同一个文件冲突
             if global_rank == 0:
-                # 只有当这次跑出来的 FID 真的变好了，才保存
                 if current_fid < best_fid:
                     best_fid = current_fid
                     print(f"\n" + "★"*60)
@@ -419,31 +408,22 @@ def main(args):
                     print(f"★ Saving best checkpoint...")
                     print("★"*60 + "\n")
                     
-                    # 调用你改好的 save_model
-                    # 注意：确保你的 save_model 现在接受 best_fid 作为一个参数，或者它能从上下文读取
                     misc.save_model(
                         args=args, 
                         model_without_ddp=model_without_ddp, 
                         optimizer=optimizer,
                         epoch=epoch, 
-                        epoch_name="best", # 强制保存为 checkpoint-best.pth
-                        best_fid=best_fid   # 传入当前的最佳 FID
+                        epoch_name="best", 
+                        best_fid=best_fid   
                     )
-                    # 2. 【关键新增】：同步最佳权重到 WandB 云端
                     if args.use_wandb and wandb.run is not None:
-                        # 构造本地文件路径（确保与 save_model 逻辑一致）
                         best_ckpt_local_path = os.path.join(args.output_dir, "checkpoint-best.pth")
                         
                         if os.path.exists(best_ckpt_local_path):
-                            # 使用 wandb.save 上传
-                            # base_path 设置为 output_dir 可以让云端目录结构更整洁
-                            # policy="now" 表示立即开始上传，不等待训练结束
                             wandb.save(best_ckpt_local_path, base_path=args.output_dir, policy="now")
                             print(f">>> [WANDB] Successfully synced best model to cloud: {best_ckpt_local_path}")
-                    # 同步到 WandB 的汇总面板，方便直观查看
                     if wandb.run is not None:
                         wandb.run.summary["best_fid"] = best_fid
-            # ------------------------------------------
 
             torch.cuda.empty_cache()
 
