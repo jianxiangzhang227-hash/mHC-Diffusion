@@ -1,12 +1,10 @@
 *.tar.gz
 output_*/
-*.npz
 *.jpg
 __pycache__/
 *.pyc
 wandb/
 *.pth
-fid_stats/
 *.png
 *.svg
 wandb
