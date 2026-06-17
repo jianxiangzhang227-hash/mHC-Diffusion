@@ -20,7 +20,7 @@ cd jit_mhc
 Create and activate the base conda environment:
 ```bash
 conda env create -f environment.yaml
-conda activate jit
+conda activate mhc_jit
 ```
 
 Next, if you get `undefined symbol: iJIT_NotifyEvent` when importing `torch`, fix it by reinstalling torch:

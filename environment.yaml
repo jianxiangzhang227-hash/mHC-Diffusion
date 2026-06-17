@@ -1,4 +1,4 @@
-name: jit
+name: mhc_jit
 channels:
   - pytorch
   - defaults
