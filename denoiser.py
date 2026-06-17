@@ -1,7 +1,9 @@
 import torch
 import torch.nn as nn
-from model_jit import JiT_models
-
+# from model_jit_finetune import JiT_models
+# from model_jit_ft_condition_t import JiT_models
+from model import JiT_models
+import copy
 
 class Denoiser(nn.Module):
     def __init__(
@@ -15,6 +17,11 @@ class Denoiser(nn.Module):
             num_classes=args.class_num,
             attn_drop=args.attn_dropout,
             proj_drop=args.proj_dropout,
+            finetune_mode=getattr(args, 'finetune', False),
+            num_streams=getattr(args, 'num_streams', 4),
+            fix_hres_identity=getattr(args, 'fix_hres_identity', False),
+            num_fracs=getattr(args, 'num_fracs', 1),
+            use_long_res=getattr(args, 'use_long_res', False),
         )
         self.img_size = args.img_size
         self.num_classes = args.class_num
@@ -36,9 +43,7 @@ class Denoiser(nn.Module):
         self.steps = args.num_sampling_steps
         self.cfg_scale = args.cfg
         self.cfg_interval = (args.interval_min, args.interval_max)
-        # --- 插入开始 ---
-        self.step_snapshots = {}
-        # --- 插入结束 ---
+
     def drop_labels(self, labels):
         drop = torch.rand(labels.shape[0], device=labels.device) < self.label_drop_prob
         out = torch.where(drop, torch.full_like(labels, self.num_classes), labels)
@@ -65,18 +70,7 @@ class Denoiser(nn.Module):
         loss = loss.mean(dim=(1, 2, 3)).mean()
 
         return loss
-    def _get_block_snapshots(self):
-        """抓取所有 Block 当前的特征快照"""
-        snapshot = {}
-        for i, block in enumerate(self.net.blocks):
-            if hasattr(block, 'last_activations') and block.last_activations is not None:
-                snapshot[(i, 'last_activations')] = block.last_activations.detach().clone()
-        return snapshot
 
-    def _restore_block_snapshots(self, snapshot):
-        """将快照恢复回 Block，供 CKA 函数读取"""
-        for (i, attr), val in snapshot.items():
-            setattr(self.net.blocks[i], attr, val)
     @torch.no_grad()
     def generate(self, labels):
         device = labels.device
@@ -90,23 +84,24 @@ class Denoiser(nn.Module):
             stepper = self._heun_step
         else:
             raise NotImplementedError
-        # --- 插入开始 ---
-        self.step_snapshots = {}
-        mid_step = (self.steps - 1) // 2
-        # --- 插入结束 ---
+        # Initialize snapshot storage
+        self.mhc_snapshot_first = None
+        self.mhc_snapshot_middle = None
+        self.mhc_snapshot_last = None
+        mid_step = (self.steps - 1) // 2  # 中间步索引
         # ode
         for i in range(self.steps - 1):
             t = timesteps[i]
             t_next = timesteps[i + 1]
             z = stepper(z, t, t_next, labels)
-            # --- [同步逻辑] 在特定步数抓取快照 ---
+            # Save snapshots after first and middle step
             if i == 0:
-                self.step_snapshots['first'] = self._get_block_snapshots()
+                self.mhc_snapshot_first = self._get_complete_step_snapshot()
             if i == mid_step:
-                self.step_snapshots['middle'] = self._get_block_snapshots()
+                self.mhc_snapshot_middle = self._get_complete_step_snapshot()
         # last step euler
         z = self._euler_step(z, timesteps[-2], timesteps[-1], labels)
-        self.step_snapshots['last'] = self._get_block_snapshots()
+        self.mhc_snapshot_last = self._get_complete_step_snapshot()
         return z
 
     @torch.no_grad()
@@ -146,7 +141,37 @@ class Denoiser(nn.Module):
     @torch.no_grad()
     def update_ema(self):
         source_params = list(self.parameters())
+        
+        # 优化：只对 requires_grad=True 的参数（即 mHC 参数）执行 EMA 计算
+        # 因为冻结的基础模型权重永远不更新，执行 EMA 是无意义的算力浪费
         for targ, src in zip(self.ema_params1, source_params):
-            targ.detach().mul_(self.ema_decay1).add_(src, alpha=1 - self.ema_decay1)
+            if src.requires_grad:
+                targ.detach().mul_(self.ema_decay1).add_(src, alpha=1 - self.ema_decay1)
+                
         for targ, src in zip(self.ema_params2, source_params):
-            targ.detach().mul_(self.ema_decay2).add_(src, alpha=1 - self.ema_decay2)
+            if src.requires_grad:
+                targ.detach().mul_(self.ema_decay2).add_(src, alpha=1 - self.ema_decay2)
+
+    def _get_complete_step_snapshot(self):
+        """抓取该步数的所有关键信息（控制参数+特征数据）"""
+        snapshot = {}
+        for i, block in enumerate(self.net.blocks):
+            for name, mhc in [("mhc_attn", block.mhc_attn), ("mhc_mlp", block.mhc_mlp)]:
+                # 必须包含这些属性
+                attrs = [
+                    "last_alpha_pre_static", "last_dynamic_alpha_adj", "last_alpha_pre",
+                    "last_alpha_residual_static", "last_alpha_residual", 
+                    "last_beta_post_static", "last_dynamic_beta_adj", "last_beta_post",
+                    "last_full_residuals", "last_input_residuals"
+                ]
+                for attr in attrs:
+                    val = getattr(mhc, attr, None)
+                    if val is not None:
+                        snapshot[(i, name, attr)] = val.detach().clone()
+        return snapshot
+
+    def _restore_mhc_matrices(self, snapshot):
+        """把快照写回 mHC 的 last_* 属性，供 log 函数读取"""
+        for (i, mhc_name, attr), val in snapshot.items():
+            mhc = getattr(self.net.blocks[i], mhc_name)
+            setattr(mhc, attr, val)

@@ -79,8 +79,7 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
             # Debug 确定的形状: [B, L, S, F, Sub_D]
             b_size, l_size, s_size, f_size, sub_d = f_raw.shape
             
-            # --- 视角 A：宏观流 (Macro) ---
-            # 合并 F 和 Sub_D 维度 -> [B, L, S, D]
+            # Perspective A: Macro-stream
             f_macro_4d = f_raw.reshape(b_size, l_size, s_size, f_size * sub_d)
             
             # 序列截断 (处理 In-context)
@@ -97,7 +96,7 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
             # 整理为 [S, (B*L), D] 并保存在列表（仍在 GPU）
             macro_features.append(f_macro_4d.permute(2, 0, 1, 3).reshape(s_size, n_samples, -1))
             
-            # --- 视角 B：微观分块 (Micro) ---
+            # Perspective B: Micro-block
             # [B, L, S, F, Sub_D] -> [S, F, B, L, Sub_D] -> [S*F, (B*L), Sub_D]
             f_micro = f_micro_raw.permute(2, 3, 0, 1, 4).reshape(s_size * f_size, n_samples, sub_d)
             micro_features.append(f_micro)
@@ -162,7 +161,7 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
         # =====================================================================
         log_dict = {}
         
-        # --- 视角 1：层间宏观对比 ---
+        # Perspective 1: Macro-level between layers
         # 40x40 的矩阵需要极大的画布才能容纳 4位小数，宽高比调整为 28x14
         fig_inter, (ax1, ax2) = plt.subplots(1, 2, figsize=(32, 14)) 
         
@@ -197,7 +196,7 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
         buf_inter.seek(0)
         log_dict[f"{folder_prefix}/{step_tag}_step/Inter_Layer_Comparison"] = wandb.Image(Image.open(buf_inter))
 
-        # --- 视角 2：宏观流内解耦 (S x S) ---
+        # Perspective 2: Macro-stream intra-decoupling
         if macro_intra_mats:
             # 40 个子图，建议排版为 5 列 x 8 行，充分利用空间
             cols = 5
@@ -218,7 +217,7 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
             buf_macro.seek(0)
             log_dict[f"{folder_prefix}/{step_tag}_step/Intra_Stream_MACRO"] = wandb.Image(Image.open(buf_macro))
 
-        # --- 视角 3：微观切片内解耦 (SF x SF) ---
+        # Perspective 3: Micro-slice intra-decoupling
         if micro_intra_mats:
             cols = 5
             rows = (num_layers + cols - 1) // cols
@@ -249,7 +248,7 @@ def log_cka_deep_analysis(model, epoch, args, step_tag="last"):
 def log_stream_features_to_wandb(model, epoch, args, layer_idx=10, step_tag="last"): # <--- 增加 step_tag 参数
     if wandb.run is None: return
     
-    # --- [根据模式和步数生成动态路径] ---
+    # Generate dynamic paths based on mode and steps
     mode_suffix = "_static" if getattr(args, 'train_static_only', False) else ("_dynamic" if getattr(args, 'train_dynamic_only', False) else "")
     
     # 路径格式：Features_static/first_step/Layer_10
@@ -327,7 +326,7 @@ def log_stream_features_to_wandb(model, epoch, args, layer_idx=10, step_tag="las
 def log_mhc_matrices_to_wandb(model, epoch, args, is_eval=False, step_tag="last"):
     if wandb.run is None: return
     
-    # --- 根据训练模式生成后缀 ---
+    # Generate suffix based on training mode
     mode_suffix = ""
     if getattr(args, 'train_static_only', False):
         mode_suffix = "_static"
@@ -544,7 +543,7 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             }
             
             # Log separate learning rates for Muon + AdamW
-            # --- [核心修复：鲁棒的 LR 记录逻辑] ---
+            # Robust LR logging logic
             if isinstance(optimizer, list):
                 if len(optimizer) >= 2:
                     # 模式：Muon + AdamW
@@ -643,7 +642,7 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
             print(">>> [EVAL] Capturing mHC matrices: first / middle / last step snapshots...")
             m = model_without_ddp
 
-            # --- 依次恢复快照，调用 log，再恢复回 last（不影响后续生成）---
+            # Restore snapshots and log sequentially
             for step_tag, snapshot_attr in [
                 ("first",  "mhc_snapshot_first"),
                 ("middle", "mhc_snapshot_middle"),
@@ -659,7 +658,7 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
                     # 2. 绘制层间和流间 CKA 分析图
                     log_cka_deep_analysis(m, epoch, args, step_tag=step_tag)
                     
-                    # --- [建议移入这里]：观察 Layer 10 的特征分布是如何随扩散步变化的 ---
+                    # Observe how feature distribution of Layer 10 changes with diffusion steps
                     # 这样你就能看到“噪声”是如何慢慢变成“结构”的
                     print(f">>> [EVAL] Extracting Stream Features for {step_tag} step (Layer 10)...")
                     log_stream_features_to_wandb(m, epoch, args, layer_idx=10, step_tag=step_tag) 

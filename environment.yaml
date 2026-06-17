@@ -9,12 +9,19 @@ dependencies:
   - pytorch-cuda=12.4
   - pytorch=2.5.1
   - torchvision=0.20.1
-  - numpy=1.22
   - pip:
+    - numpy==1.22.3
     - opencv-python==4.11.0.86
     - timm==0.9.12
-    - tensorboard==2.10.0
+    - tensorboard
     - scipy==1.9.1
     - einops==0.8.1
     - gdown==5.2.0
+    - git+https://github.com/kellerjordan/muon.git
+    - six
+    - wandb
+    - matplotlib==3.6.3
+    - seaborn==0.12.2
+    - pandas==1.5.3
+    - peft
     - -e git+https://github.com/LTH14/torch-fidelity.git@master#egg=torch-fidelity

@@ -229,11 +229,11 @@ class ManifoldConstrainedHyperConnections(Module):
         branch: Module | None = None,
         layer_index = None,
         dropout = 0.,
-        residual_transform: Module | None = None, # to support resnet blocks where dimension in not equal to dimension out - usually a residual conv
-        add_branch_out_to_residual = True,  # will disable depth connections (weighted residual sum with beta) if set False
-        num_input_views = 1,                # allow for the branch module to receive multiple input views, dimension placed on the very left (before batch)
+        residual_transform: Module | None = None,
+        add_branch_out_to_residual = True,
+        num_input_views = 1,
         depth_residual_fn = add,
-        num_fracs = 1,                      # https://arxiv.org/abs/2503.14125
+        num_fracs = 1,
         sinkhorn_iters = 20,
         log_domain_sinkhorn = False,
         residual_mix_constraint_fn: Callable | None = None,
@@ -241,166 +241,134 @@ class ManifoldConstrainedHyperConnections(Module):
         num_dynamic_alpha_proposals = 1,
         use_triton_sinkhorn = False,
         finetune_mode = False,
-        fix_hres_identity = False, # <--- 接收参数
+        fix_hres_identity = False,
+        # === [新增] 混合方案参数 (Alpha & Beta) ===
+        use_hybrid_alpha = True,
+
+        hybrid_alpha_pre_weight = 0.01,      # [新增] 专门给 alpha_pre 的权重
+        hybrid_alpha_residual_weight = 0.01, # [新增] 专门给 alpha_residual 的权重
+        use_hybrid_beta = True,          # [新增] 是否使用 Beta 混合方案
+        hybrid_beta_weight = 0.01,        # [新增] 局部 beta 的权重
+        condition_dim = None,
     ):
-        """
-        Appendix J, Algorithm2 in - https://arxiv.org/abs/2409.19606
-        """
         super().__init__()
+        
         # =====================================================================
-        # [新增初始化：快照缓冲区声明]
-        # 预先声明这些属性为 None，防止在第一次前向传播前被访问时触发崩溃
+        # [快照缓冲区声明]
         # =====================================================================
-        # Alpha 相关的 3 种状态
         self.last_alpha_pre_static = None
         self.last_alpha_residual_static = None
         self.last_dynamic_alpha_adj = None
         self.last_alpha_pre = None
         self.last_alpha_residual = None
-        
         if add_branch_out_to_residual:
             self.last_beta_post_static = None
             self.last_dynamic_beta_adj = None
             self.last_beta_post = None
         # =====================================================================
+        
         self.branch = branch
         self.finetune_mode = finetune_mode
-        self.fix_hres_identity = fix_hres_identity # <--- 保存参数
-        # frac-connections paper - num_fracs > 1 will be the `m` in their paper https://arxiv.org/abs/2503.14125
-
+        self.fix_hres_identity = fix_hres_identity
+        
+        # === [混合方案配置] ===
+        self.use_hybrid_alpha = use_hybrid_alpha
+        self.use_hybrid_beta = use_hybrid_beta
+        self.hybrid_beta_weight = hybrid_beta_weight
+        self.condition_dim = condition_dim
+        self.hybrid_alpha_pre_weight = hybrid_alpha_pre_weight           # [修正]
+        self.hybrid_alpha_residual_weight = hybrid_alpha_residual_weight # [修正]
         assert num_fracs >= 1
-
         self.num_fracs = num_fracs
         self.has_fracs = num_fracs > 1
-
         self.split_fracs = Rearrange('b ... (f d) -> b ... f d', f = num_fracs)
         self.merge_fracs = Rearrange('b ... f d -> b ... (f d)')
-
         assert divisible_by(dim, num_fracs), f'feature dimension ({dim}) must be divisible by the `num_fracs` ({num_fracs})'
-
-        dim //= num_fracs # effective dim handled in dimension is feature dimension divided by num fractions
-
-        # they used layernorm in paper, but rmsnorm is fine given what we know now
-
+        dim //= num_fracs
+        
         self.norm = RMSNorm(dim)
-
         assert num_residual_streams > 0, '`num_residual_streams` must be greater than 0'
-
         self.num_residual_streams = num_residual_streams
-        init_residual_index = default(layer_index, randrange(num_residual_streams)) % num_residual_streams # just choose one random residual stream if layer index not given
-
-        # handle the parameter dimensions, which may require (num_residuals x num_fractions) - generalizing hyper + frac connections
-
+        init_residual_index = default(layer_index, randrange(num_residual_streams)) % num_residual_streams
+        
         num_residual_streams_fracs = num_residual_streams * num_fracs
         num_input_views_fracs = num_input_views * num_fracs
-
         self.num_fracs = num_fracs
-        self.num_input_views_fracs = num_input_views_fracs   # store for later use
+        self.num_input_views_fracs = num_input_views_fracs
         self.num_residual_streams_fracs = num_residual_streams_fracs
-
-        # width num residual streams
-
+        
         assert num_input_views >= 1
         self.num_input_views = num_input_views
-
-        # number of dynamic alpha proposals, for averaging Hres across proposals
-
+        
         self.has_dynamic_alpha_proposals = num_dynamic_alpha_proposals > 1
         self.num_dynamic_alpha_proposals = num_dynamic_alpha_proposals
-
+        
         # width connection
-
         init_alpha0 = torch.zeros((num_residual_streams_fracs, num_input_views_fracs))
         init_alpha0[init_residual_index, :] = 1.
-
         self.static_alpha = nn.Parameter(cat((init_alpha0, torch.eye(num_residual_streams_fracs)), dim = 1))
-
         self.dynamic_alpha_fn = nn.Parameter(torch.zeros(num_dynamic_alpha_proposals, dim, num_residual_streams_fracs + num_input_views_fracs))
-
         self.pre_branch_scale = nn.Parameter(torch.ones(1) * 1e-2)
         self.residual_scale = nn.Parameter(torch.ones(1) * 1e-2)
-
+        
+        # === [新增] 全局 Alpha 调制 MLP ===
+        if self.use_hybrid_alpha and exists(condition_dim):
+            self.alpha_modulation = nn.Sequential(
+                nn.SiLU(),
+                nn.Linear(condition_dim, num_residual_streams_fracs * (num_input_views_fracs + num_residual_streams_fracs), bias=True)
+            )
+            nn.init.constant_(self.alpha_modulation[-1].weight, 0)
+            nn.init.constant_(self.alpha_modulation[-1].bias, 0)
+        else:
+            self.alpha_modulation = None
+        
         # depth connection related (beta)
-
         self.add_branch_out_to_residual = add_branch_out_to_residual
-
         if add_branch_out_to_residual:
             self.static_beta = nn.Parameter(torch.ones(num_residual_streams, num_fracs, 1))
-
             self.dynamic_beta_fn = nn.Parameter(torch.zeros(dim, num_fracs))
-
             self.h_post_scale = nn.Parameter(torch.ones(()) * 1e-2)
+            
+            # === [新增] 全局 Beta 调制 MLP ===
+            if self.use_hybrid_beta and exists(condition_dim):
+                self.beta_modulation = nn.Sequential(
+                    nn.SiLU(),
+                    nn.Linear(condition_dim, num_residual_streams * num_fracs * num_fracs, bias=True)
+                )
+                nn.init.constant_(self.beta_modulation[-1].weight, 0)
+                nn.init.constant_(self.beta_modulation[-1].bias, 0)
+            else:
+                self.beta_modulation = None
+        
         # =================================================================
-        # === 核心：微调模式下的严格等效初始化 + 噪声破缺 ,初始化为能退化为单流残差的情况===
+        # === 微调模式初始化 ===
         # =================================================================
-
         if self.finetune_mode:
             with torch.no_grad():
-                # 1. H_pre: 。 
                 self.static_alpha.data[:, :num_input_views_fracs].fill_(6.0)
-                
-                # 2. H_res: 
                 self.static_alpha.data[:, num_input_views_fracs:].fill_(-6.0)
                 S_total = num_residual_streams * num_fracs
                 self.static_alpha.data[:, num_input_views_fracs:].view(S_total, S_total).diagonal().fill_(6.0)
-                
-                # 3. H_post: 严格数学对齐 (1/n 缩放)
-                # 这一步计算结果是精确的，直接保留原公式。
                 if add_branch_out_to_residual:
                     target_sigmoid = 1.0 / (2.0 * num_residual_streams)
                     init_beta_val = math.log(target_sigmoid / (1.0 - target_sigmoid))
                     self.static_beta.data.fill_(init_beta_val)
-                
-
                 self.pre_branch_scale.data.fill_(0.01)
                 self.residual_scale.data.fill_(0.01)
                 if add_branch_out_to_residual:
                     self.h_post_scale.data.fill_(0.01)
-                
                 self.static_alpha.data.add_(torch.randn_like(self.static_alpha.data) * 0.02)
                 if add_branch_out_to_residual:
                     self.static_beta.data.add_(torch.randn_like(self.static_beta.data) * 0.02)
-        '''
-        # =================================================================
-        # === 核心：微调模式下的【随机多样化】初始化 (打破对称性) ===
-        # =================================================================
-        if self.finetune_mode:
-            with torch.no_grad():
-                # 1 & 2. 同时初始化 H_pre 和 H_res (它们共用 static_alpha)
-                # 使用均值为 0，标准差为 1.0 的正态分布。
-                # 均值 0 保证了 Sigmoid 后约为 0.5，Sinkhorn 后约为 1/n。
-                # 这样既有随机性，又保证了初始信号不会溢出或消失。
-                nn.init.normal_(self.static_alpha.data, mean=0.0, std=1.0)
-                
-                # 3. 初始化 H_post (static_beta)
-                if add_branch_out_to_residual:
-                    nn.init.normal_(self.static_beta.data, mean=0.0, std=1.0)
-                
-                # 4. 动态分支缩放因子保持较小 (1e-2)
-                # 这样在训练初期，模型会优先集中精力把“乱成一团”的静态路由理顺
-                self.pre_branch_scale.data.fill_(0.01)
-                self.residual_scale.data.fill_(0.01)
-                if add_branch_out_to_residual:
-                    self.h_post_scale.data.fill_(0.01)
-                
-                # 5. 因为上面已经全矩阵随机化了，就不再需要额外的 0.02 小噪声了
-                # 直接删掉原代码末尾那两行 .add_ 逻辑，保持初始化纯净
-        '''
-        # =================================================================
-        # =================================================================
-        # =================================================================
+        
         # Hres constraint related
-        # by default is sinkhorn
-
         use_triton_sinkhorn_and_available = False
-
         if use_triton_sinkhorn:
             try:
                 from hyper_connections.triton_sinkhorn import triton_sinkhorn, is_triton_available
                 use_triton_sinkhorn_and_available = is_triton_available()
             except ImportError:
                 use_triton_sinkhorn_and_available = False
-
         if use_triton_sinkhorn_and_available:
             self.residual_mix_constraint_fn = partial(triton_sinkhorn, iters = sinkhorn_iters)
         else:
@@ -408,187 +376,170 @@ class ManifoldConstrainedHyperConnections(Module):
                 residual_mix_constraint_fn,
                 partial(sinkhorn_knopps if not log_domain_sinkhorn else log_domain_sinkhorn_knopps, iters = sinkhorn_iters)
             )
-
-        # dropouts
-
+        
         self.dropout = nn.Dropout(dropout)
-
-        # maybe residual transform
-
         self.residual_transform = default(residual_transform, nn.Identity())
-
-        # maybe custom depth connection residual function
-        # this is to prepare for gating the addition of the branch outputs to the residual streams
-        # needed for memory lanes a la RMT / LMM
-
         self.depth_residual_fn = depth_residual_fn
-
-        # forwarding method names
-
         self.forward_method_names = forward_method_names
-
         for forward_method_name in self.forward_method_names:
             assert not hasattr(self, forward_method_name)
-
             fn = getattr(self.branch, forward_method_name)
             setattr(self, forward_method_name, fn)
 
-
     def width_connection(
         self,
-        residuals
+        residuals,
+        condition = None,
     ):
-        # === [新增代码：截获最原始的输入残差流] ===
-        # 仅在评测时保存，防止卡死训练编译
+        # === [截获最原始的输入残差流] ===
         if not self.training:
             with torch.no_grad():
                 self.last_input_residuals = residuals.detach().clone()
-
+        
         streams, fracs = self.num_residual_streams, self.num_fracs
         num_input_views_fracs = self.num_input_views_fracs
         num_residual_streams_fracs = self.num_residual_streams_fracs
-
-        residuals = self.residual_transform(residuals) # *要点*这里的residual_transform是一个恒等映射nn.Identity()
-
-        # width connection
-
-        # split out fractions
-
+        
+        residuals = self.residual_transform(residuals)
         residuals = self.split_fracs(residuals)
-        # ========================================
-        # *要点*快照保存
+        
         if not self.training:
             with torch.no_grad():
-                # 记录原始残差流：形状为 [Batch, Seq, Streams, Dim]
                 self.last_full_residuals = residuals.detach().clone()
-        # ========================================
-        # norm
-
-        normed = self.norm(residuals) 
-
-        # alpha for weighted sum of residuals going into branch
-        #*要点*精度转换
+        
+        normed = self.norm(residuals)
         dtype = residuals.dtype
-
         normed = normed.float()
-        #*要点*动态权重的计算和维度展平，H_pre 和 H_res 共用一个动态权重矩阵，这里把Hpre和Hpost一起算出来了
+
+        # ========================================
+        # === [Alpha 混合方案] ===
+        # ========================================
+        
+        # 1. 局部 Alpha (原 mHC 逻辑)
         wc_weight = einsum(normed, self.dynamic_alpha_fn.float(), '... d, p d mix -> p ... mix')
         wc_weight = rearrange(wc_weight, '... s1 f2 mix -> ... (s1 f2) mix')
-        #*要点*Hpre和Hres的缩放因子计算，pre_branch_scale：控制去往 Attention 分支的动态权重强度。
-        #                              residual_scale：控制流转给残差直通路径（Hres）的动态权重强度。
         pre_branch_scale = repeat(self.pre_branch_scale.float(), '1 -> s', s = self.num_fracs)
         residual_scale = repeat(self.residual_scale.float(), '1 -> s', s = self.num_fracs * streams)
         alpha_scale = cat((pre_branch_scale, residual_scale))
-
         alpha_scale = repeat(alpha_scale, 'n -> (v n)', v = self.num_input_views)
-
         dynamic_alpha = wc_weight * alpha_scale
-        #*要点*Hpre和Hpost等于静态加动态
-        alpha = dynamic_alpha + self.static_alpha.float()
+        local_alpha = dynamic_alpha + self.static_alpha.float()
 
-        # the alpha is now split and "manifold constrained" with sinkhorn and sigmoid
-        #*要点*分离出 H_pre 和 H_res 的权重矩阵，分别进行 Sigmoid 和 Sinkhorn 约束
-        alpha_pre, alpha_residual = alpha[..., :num_input_views_fracs], alpha[..., num_input_views_fracs:]
-
-        alpha_pre = alpha_pre.sigmoid()
-
-        # =====================================================================
-        # *要点*：拦截 H_res，如果是固定模式，则丢弃网络输出，强制替换为单位阵
-        # =====================================================================
-        if getattr(self, 'fix_hres_identity', False):
-            # 1. 生成一个纯净的、没有梯度的单位矩阵 I
-            eye_mat = torch.eye(num_residual_streams_fracs, device=alpha.device, dtype=alpha.dtype)
+        local_alpha_pre = local_alpha[..., :num_input_views_fracs]
+        local_alpha_res = local_alpha[..., num_input_views_fracs:]
+        #*要点*这里local_alpha就是之前代码的alpha
+        # 2. 全局 Alpha (JiT 风格)
+        if self.use_hybrid_alpha and exists(self.alpha_modulation) and exists(condition):
+            global_alpha_raw = self.alpha_modulation(condition)
+            global_alpha_raw = rearrange(global_alpha_raw, 'b (s t) -> b s t', s = num_residual_streams_fracs, t = num_input_views_fracs + num_residual_streams_fracs)
             
-            # 2. 直接将单位阵扩展(广播)成与 alpha_residual 相同的多维形状 (p, batch, seq, M, M)
-            # 这步极其安全，直接覆盖掉了刚才网络算出来的 alpha_residual
+            # 【关键修改】：确保 Batch 维度对齐到第 2 位 (索引 1)，第一位留给 Proposal
+            global_alpha_raw = rearrange(global_alpha_raw, 'b s t -> 1 b 1 s t') 
+                        # 【关键修改】：在这里直接把 global 也拆了
+            global_alpha_pre_raw = global_alpha_raw[..., :num_input_views_fracs]
+            global_alpha_res_raw = global_alpha_raw[..., num_input_views_fracs:]
+        else:
+            global_alpha_raw = None
+        
+        # 3. 融合
+        if self.use_hybrid_alpha and exists(global_alpha_raw):
+            # Debug 日志 (仅在出错时或第一次运行时查看)
+            # if local_alpha.shape[1] != global_alpha_raw.shape[1]:
+            #    print(f"DEBUG: local_alpha {local_alpha.shape}, global {global_alpha_raw.shape}")
+            #*要点*融合局部（local_alpha）和全局 Alpha（global_alpha_raw），生成最终的 Alpha 权重矩阵
+            #*要点*这里的全局 Alpha是通过condition输入到一个 MLP 里算出来的，这个condition在class JIT 中定义和赋值，一次扩散步一个condition，这是融合了时间和类别标签的信息
+            alpha_pre = self.hybrid_alpha_pre_weight * global_alpha_pre_raw + local_alpha_pre
+            alpha_residual = self.hybrid_alpha_residual_weight * global_alpha_res_raw + local_alpha_res
+        else:
+            alpha_pre = local_alpha_pre
+            alpha_residual = local_alpha_res
+        
+        # 4. 约束
+        alpha_pre = alpha_pre.sigmoid()
+        
+        if getattr(self, 'fix_hres_identity', False):
+            eye_mat = torch.eye(num_residual_streams_fracs, device=alpha.device, dtype=alpha.dtype)
             alpha_residual = eye_mat.expand_as(alpha_residual)
         else:
-            # 正常模式：跑原来的 Sinkhorn 约束
             alpha_residual = self.residual_mix_constraint_fn(alpha_residual)
-
+        
         # =====================================================================
-        # *要点*快照保存逻辑，保存三个矩阵
+        # === Alpha 快照保存 ===
         # =====================================================================
         with torch.no_grad():
-            # 兼容性部分：始终抓取最终值，用于 Rank 监控
-            # 当 f>1 时，矩阵是 [S*F, S*F]，依然是方阵，完全兼容你的 rank 计算
             self.last_alpha_pre = alpha_pre.detach().clone()[0, 0, 0]
             self.last_alpha_residual = alpha_residual.detach().clone()[0, 0, 0]
-
-            # 分析性部分：仅在 evaluate/generate 时运行
             if not self.training:
-                # 第一列：纯静态基准 (Sigmoid / Sinkhorn)
-                # static_alpha 形状为 [S*F, V*F + S*F]
                 self.last_alpha_pre_static = torch.sigmoid(self.static_alpha[:, :num_input_views_fracs]).detach().clone()
                 res_static_logits = self.static_alpha[:, num_input_views_fracs:].unsqueeze(0)
                 self.last_alpha_residual_static = self.residual_mix_constraint_fn(res_static_logits).detach().clone()[0]
-                
-                # 第二列：动态偏移量
-                # dynamic_alpha 形状为 [P, Batch, Seq, S*F, Mix_Fracs]
-                # 取 [0, 0, 0] 后得到 [S*F, Mix_Fracs]，完美兼容后续作图
                 self.last_dynamic_alpha_adj = dynamic_alpha.detach().clone()[0, 0, 0]
-        # =====================================================================
-        #*要点*这里又把Hpre和Hpost合起来了
+        
         alpha = cat((alpha_pre, alpha_residual), dim = -1)
-
         if self.has_dynamic_alpha_proposals:
             alpha = reduce(alpha, 'p ... -> ...', 'mean')
         else:
             alpha = rearrange(alpha, '1 ... -> ...')
-
-        alpha = rearrange(alpha, '... (s f) t -> ... s f t', s = streams) # (batch, seq, fracs1, streams, fracs2, input + residual streams)
-
-        # beta for weights from branch output back to residual streams
-
+        alpha = rearrange(alpha, '... (s f) t -> ... s f t', s = streams)
+        
+        # ========================================
+        # === [Beta 混合方案 - 新增核心逻辑] ===
+        # ========================================
+        
         beta = None
-
         if self.add_branch_out_to_residual:
-            #*要点*计算Hpost动态部分
+            # 1. 局部 Beta (原 mHC 逻辑)
             dc_weight = normed @ self.dynamic_beta_fn.float()
-            # Hpost乘 缩放后加上静态部分，得到最终的 H_post 权重矩阵
-            dynamic_beta = dc_weight * self.h_post_scale.float() 
-            beta = dynamic_beta + self.static_beta.float()
-            #*要点*让每一条流从 Attention 模块中拿回信息的比例，可以在 0 到 2 倍 之间自由调节
+            dynamic_beta = dc_weight * self.h_post_scale.float()
+            local_beta = dynamic_beta + self.static_beta.float()
+            
+            # 2. 全局 Beta (JiT 风格)
+            if self.use_hybrid_beta and exists(self.beta_modulation) and exists(condition):
+                global_beta_raw = self.beta_modulation(condition)
+                # 【关键修改】：确保维度对齐到 [B, 1, S, F, F] 以便与 [B, L, S, F, F] 相加
+                global_beta_raw = rearrange(global_beta_raw, 'b (s f1 f2) -> b 1 s f1 f2', s = streams, f1 = fracs, f2 = fracs)
+            else:
+                global_beta_raw = None
+            
+            # 3. 融合
+            if self.use_hybrid_beta and exists(global_beta_raw):
+                # if local_beta.shape[0] != global_beta_raw.shape[0]:
+                #    print(f"DEBUG: local_beta {local_beta.shape}, global {global_beta_raw.shape}")
+                beta = self.hybrid_beta_weight * global_beta_raw + local_beta
+            else:
+                beta = local_beta
+            
+            # 4. 激活：sigmoid * 2 (保持原逻辑)
             beta = beta.sigmoid() * 2
-
-            # 快照抓取逻辑
+            
+            # =====================================================================
+            # === Beta 快照保存 ===
+            # =====================================================================
             with torch.no_grad():
-                # beta 形状为 [B, L, S, F, F]
-                # 展平为 [S*F, F]，严谨地代表从“分支 Fractions”到“各流 Fractions”的映射
-                b_val = beta.detach().clone()[0, 0] 
+                b_val = beta.detach().clone()[0, 0]
                 self.last_beta_post = rearrange(b_val, 's f1 f2 -> (s f2) f1')
-
                 if not self.training:
-                    # 静态 Beta: [S, F, 1] -> 复制/广播并展平为 [S*F, F]
-                    # 逻辑：每一行代表一个分块受到的固定缩放
                     s_beta = (torch.sigmoid(self.static_beta) * 2).detach().clone()
                     self.last_beta_post_static = repeat(s_beta, 's f 1 -> (s f) f_out', f_out = fracs)
-                    
-                    # 动态 Beta: [B, L, S, F, F] -> [S*F, F]
                     d_beta = dynamic_beta.detach().clone()[0, 0]
                     self.last_dynamic_beta_adj = rearrange(d_beta, 's f1 f2 -> (s f2) f1')
-        #做混合，生成送入 Attention 分支的输入，以及送回残差流的残差部分也就是x*Hpre和x*Hres
+        
+        # ========================================
+        # === 混合计算 ===
+        # ========================================
         mix_h = einsum(alpha, residuals.float(), '... s f tf, ... s f d -> ... tf d')
-        #重排维度，准备分割开送入attention的经过Hres输出的
         mix_h = rearrange(mix_h, '... (t f) d -> ... t f d', f = fracs)
-
         if self.num_input_views == 1:
             branch_input, residuals = mix_h[..., 0, :, :], mix_h[..., 1:, :, :]
         else:
             branch_input, residuals = mix_h[..., :self.num_input_views, :, :], mix_h[..., self.num_input_views:, :, :]
             branch_input = rearrange(branch_input, 'b ... v f d -> v b ... f d')
-
-        # maybe merge fractions back
-
         branch_input = self.merge_fracs(branch_input)
-
         residuals = rearrange(residuals, 'b ... s f d -> b ... s (f d)')
-
         branch_input, residuals = tuple(t.to(dtype) for t in (branch_input, residuals))
-
         if exists(beta):
             beta = beta.to(dtype)
-
+        
         return branch_input, residuals, dict(beta = beta)
 
     def depth_connection(
@@ -599,25 +550,11 @@ class ManifoldConstrainedHyperConnections(Module):
         beta
     ):
         assert self.add_branch_out_to_residual
-
-        # maybe split fractions
-        #branch_output是attention的输出
         branch_output = self.split_fracs(branch_output)
-
-        # 'depth' connection
-
         dtype = residuals.dtype
-        #attention的输出乘上Hpost
         output = einsum(branch_output.float(), beta.float(), 'b ... f1 d, b ... s f1 f2 -> b ... s f2 d')
-
-        # merge merge back fractions
-
         output = self.merge_fracs(output)
-
-        # channel first
-        #把经过Hpost加权的分支输出送回残差流，和残差流做加法
         residuals = self.depth_residual_fn(output.to(dtype), residuals)
-
         return self.dropout(residuals)
 
     def decorate_branch(
@@ -625,45 +562,31 @@ class ManifoldConstrainedHyperConnections(Module):
         branch: Callable
     ):
         assert not exists(self.branch), 'branch was already wrapped on init'
-
         def forward_and_add_residual(residual, *args, **kwargs):
             branch_input, add_residual = self.forward(residual)
-
             branch_output = branch(branch_input, *args, **kwargs)
-
             residual = add_residual(branch_output)
-
             return residual
-
         return forward_and_add_residual
 
     def forward(
         self,
         residuals,
         *branch_args,
+        condition = None,
         **branch_kwargs
     ):
-
-        branch_input, residuals, residual_kwargs = self.width_connection(residuals)
-
+        branch_input, residuals, residual_kwargs = self.width_connection(residuals, condition = condition)
         def add_residual_fn(branch_out):
-
             if not self.add_branch_out_to_residual:
                 return branch_out
-
             (branch_out, *rest), tree_spec = tree_flatten(branch_out)
-
             branch_out = self.depth_connection(branch_out, residuals, **residual_kwargs)
-
             return tree_unflatten((branch_out, *rest), tree_spec)
-
         if not exists(self.branch):
             return branch_input, add_residual_fn
-
         branch_output = self.branch(branch_input, *branch_args, **branch_kwargs)
-
         return add_residual_fn(branch_output)
-
 mHC = ManifoldConstrainedHyperConnections
 
 ManifoldConstrainedHyperConnections.get_expand_reduce_stream_functions = staticmethod(get_expand_reduce_stream_functions)
@@ -720,6 +643,25 @@ from util.model_util import VisionRotaryEmbeddingFast, get_2d_sincos_pos_embed, 
 
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+
+
+class LongResidualConnection(nn.Module):
+    """
+    DiverseDiT-style long residual connection that fuses an early block's
+    mean-stream feature into a later block's input. Linear is zero-init so
+    connection is identity at init.
+    """
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(hidden_size * 2)
+        self.linear = nn.Linear(hidden_size * 2, hidden_size, bias=True)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+
+    def forward(self, f_early: torch.Tensor, f_late: torch.Tensor) -> torch.Tensor:
+        # f_early, f_late: (B, L, D)
+        combined = torch.cat([f_early, f_late], dim=-1)
+        return f_late + self.linear(self.norm(combined))
 
 
 class BottleneckPatchEmbed(nn.Module):
@@ -888,76 +830,7 @@ class FinalLayer(nn.Module):
         return x
 
 
-class JiTBlock(nn.Module):
-    def __init__(self, hidden_size, num_heads, mlp_ratio=4.0, attn_drop=0.0, proj_drop=0.0, 
-                 num_streams=4, layer_index=0, finetune_mode=False, fix_hres_identity=False,num_fracs=1):
-        super().__init__()
-        self.norm1 = RMSNorm(hidden_size, eps=1e-6)
-        self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, qk_norm=True,
-                              attn_drop=attn_drop, proj_drop=proj_drop)
-        self.norm2 = RMSNorm(hidden_size, eps=1e-6)
-        mlp_hidden_dim = int(hidden_size * mlp_ratio)
-        self.mlp = SwiGLUFFN(hidden_size, mlp_hidden_dim, drop=proj_drop)
-        self.adaLN_modulation = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(hidden_size, 6 * hidden_size, bias=True)
-        )
-        
-        # === 新增 mHC 初始化 ===
-        self.mhc_attn = ManifoldConstrainedHyperConnections(
-            num_residual_streams=num_streams,
-            dim=hidden_size,
-            layer_index=layer_index * 2, 
-            dropout=proj_drop,
-            finetune_mode=finetune_mode, # <--- 传入
-            fix_hres_identity=fix_hres_identity, # <--- 传入
-            num_fracs=num_fracs # <--- 传给 mHC
-        )
-        self.mhc_mlp = ManifoldConstrainedHyperConnections(
-            num_residual_streams=num_streams,
-            dim=hidden_size,
-            layer_index=layer_index * 2 + 1,
-            dropout=proj_drop,
-            finetune_mode=finetune_mode, # <--- 传入
-            fix_hres_identity=fix_hres_identity, # <--- 传入
-            num_fracs=num_fracs # <--- 传给 mHC
-        )
-
-    @torch.compile
-    def forward(self, x,  c, feat_rope=None):
-
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
-        # c 是时间嵌入 t_emb和类别嵌入 y_emb的相加结果。
-        # --- Attention Block ---
-        attn_in, x_res, kwargs_attn = self.mhc_attn.width_connection(x)
-        
-        # Standard Block Logic on aggregated stream
-        attn_in = modulate(self.norm1(attn_in), shift_msa, scale_msa)
-        attn_out = self.attn(attn_in, rope=feat_rope)
-        attn_out = gate_msa.unsqueeze(1) * attn_out # Apply gate
-        
-        # mHC Depth Connection: 将结果写回多流
-        x = self.mhc_attn.depth_connection(attn_out, x_res, **kwargs_attn)
-        
-        # --- MLP Block ---
-        # mHC Width Connection
-        mlp_in, x_res, kwargs_mlp = self.mhc_mlp.width_connection(x)
-        
-        # Standard Block Logic
-        mlp_in = modulate(self.norm2(mlp_in), shift_mlp, scale_mlp)
-        mlp_out = self.mlp(mlp_in)
-        mlp_out = gate_mlp.unsqueeze(1) * mlp_out # Apply gate
-        
-        # mHC Depth Connection
-        x = self.mhc_mlp.depth_connection(mlp_out, x_res, **kwargs_mlp)
-        
-        return x
-
-
 class JiT(nn.Module):
-    """
-    Just image Transformer.
-    """
     def __init__(
         self,
         input_size=256,
@@ -973,14 +846,18 @@ class JiT(nn.Module):
         bottleneck_dim=128,
         in_context_len=32,
         in_context_start=8,
-        num_streams=4, # 默认流数
+        num_streams: int = 4,
+        sinkhorn_iters: int = 20,
         finetune_mode=False,
-        fix_hres_identity=False, # <--- 新增
-        num_fracs=1,  # <--- 新增
+        fix_hres_identity=False,
+        num_fracs=1,
+        use_long_res=False,
+        **kwargs
     ):
         super().__init__()
-        self.num_streams = num_streams # 保存流数
-        self.num_fracs = num_fracs # <--- 存储
+        self.num_streams = num_streams
+        self.num_fracs = num_fracs
+        self.depth = depth
         self.in_channels = in_channels
         self.out_channels = in_channels
         self.patch_size = patch_size
@@ -991,87 +868,46 @@ class JiT(nn.Module):
         self.in_context_start = in_context_start
         self.num_classes = num_classes
         self.finetune_mode = finetune_mode
-        self.use_checkpoint = False # <--- 添加这一行，默认关闭
-        self.fix_hres_identity = fix_hres_identity # <--- 新增
-        # time and class embed
+        self.use_checkpoint = False
+        self.fix_hres_identity = fix_hres_identity
+        self.use_long_res = use_long_res
+        
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size)
-
-        # linear embed
         self.x_embedder = BottleneckPatchEmbed(input_size, patch_size, in_channels, bottleneck_dim, hidden_size, bias=True)
 
-        # use fixed sin-cos embedding
         num_patches = self.x_embedder.num_patches
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, hidden_size), requires_grad=False)
 
-        # in-context cls token
         if self.in_context_len > 0:
             self.in_context_posemb = nn.Parameter(torch.zeros(1, self.in_context_len, hidden_size), requires_grad=True)
             torch.nn.init.normal_(self.in_context_posemb, std=.02)
 
-        # rope
         half_head_dim = hidden_size // num_heads // 2
         hw_seq_len = input_size // patch_size
-        self.feat_rope = VisionRotaryEmbeddingFast(
-            dim=half_head_dim,
-            pt_seq_len=hw_seq_len,
-            num_cls_token=0
-        )
-        self.feat_rope_incontext = VisionRotaryEmbeddingFast(
-            dim=half_head_dim,
-            pt_seq_len=hw_seq_len,
-            num_cls_token=self.in_context_len
-        )
+        self.feat_rope = VisionRotaryEmbeddingFast(dim=half_head_dim, pt_seq_len=hw_seq_len, num_cls_token=0)
+        self.feat_rope_incontext = VisionRotaryEmbeddingFast(dim=half_head_dim, pt_seq_len=hw_seq_len, num_cls_token=self.in_context_len)
 
-        # transformer
-        self.blocks = nn.ModuleList([
-            JiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio,
-                     attn_drop=attn_drop if (depth // 4 * 3 > i >= depth // 4) else 0.0,
-                     proj_drop=proj_drop if (depth // 4 * 3 > i >= depth // 4) else 0.0,
-                     # === 传递参数 ===
-                     finetune_mode=self.finetune_mode,
-                     fix_hres_identity=self.fix_hres_identity, # <--- 传给 Block
-                     num_streams=num_streams,
-                     num_fracs=num_fracs, # <--- 传给 Block
-                     layer_index=i)
-            for i in range(depth)
-        ])
-
-        # linear predict
-        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
-
-        self.initialize_weights()
         if self.finetune_mode:
             class FinetuneExpand(nn.Module):
                 def __init__(self, n_streams):
                     super().__init__()
                     self.n_streams = n_streams
-                    
                 def forward(self, x):
-                    # x: [B, L, D]
-                    # 1. 在倒数第二维插入 S 维度 (Repeat)
-                    # out: [B, L, S, D]
-                    # 注意：einops 'repeat' 写法: repeat(x, '... d -> ... s d', s=self.n_streams)
-                    # 或者原生写法：
-                    out = x.unsqueeze(-2).repeat(*([1]*(x.ndim-1)), self.n_streams, 1)
-                    
-                    # 2. 数值缩放 (Signal Scaling)
-                    # 既然 reduce_fn 是 sum，这里除以 n，总和依然是 x，实现恒等映射
-                    return out / self.n_streams
-                    
+                    return x.unsqueeze(-2).repeat(*([1]*(x.ndim-1)), self.n_streams, 1) / self.n_streams
             self.expand_fn = FinetuneExpand(num_streams)
-            
-            # 严格使用 sum，在 S 维度 (倒数第二维) 求和
-            # 输入 [B, L, S, D] -> 输出 [B, L, D]
             self.reduce_fn = Reduce('... s d -> ... d', 'sum')
+        
+        n_lrc = depth // 2
+        if self.use_long_res:
+            self.long_res = nn.ModuleList([LongResidualConnection(hidden_size) for _ in range(n_lrc)])
         else:
-            # 全量训练模式，保持原逻辑
-            self.expand_fn, self.reduce_fn = get_expand_reduce_stream_functions(
-                num_streams, add_stream_embed=False, dim=hidden_size
-            )
+            self.long_res = nn.ModuleList()
+
+        self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
+        self.initialize_weights()
 
     def initialize_weights(self):
-        # Initialize transformer layers:
         def _basic_init(module):
             if isinstance(module, nn.Linear):
                 torch.nn.init.xavier_uniform_(module.weight)
@@ -1079,89 +915,70 @@ class JiT(nn.Module):
                     nn.init.constant_(module.bias, 0)
         self.apply(_basic_init)
 
-        # Initialize (and freeze) pos_embed by sin-cos embedding:
         pos_embed = get_2d_sincos_pos_embed(self.pos_embed.shape[-1], int(self.x_embedder.num_patches ** 0.5))
         self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float().unsqueeze(0))
 
-        # Initialize patch_embed like nn.Linear (instead of nn.Conv2d):
-        w1 = self.x_embedder.proj1.weight.data
-        nn.init.xavier_uniform_(w1.view([w1.shape[0], -1]))
-        w2 = self.x_embedder.proj2.weight.data
-        nn.init.xavier_uniform_(w2.view([w2.shape[0], -1]))
-        nn.init.constant_(self.x_embedder.proj2.bias, 0)
-
-        # Initialize label embedding table:
-        nn.init.normal_(self.y_embedder.embedding_table.weight, std=0.02)
-
+        nn.init.constant_(self.y_embedder.embedding_table.weight, 0)
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
 
-        # Zero-out adaLN modulation layers:
-        for block in self.blocks:
-            nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
-            nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
-
-        # Zero-out output layers:
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].weight, 0)
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].bias, 0)
-
         nn.init.constant_(self.final_layer.linear.weight, 0)
         nn.init.constant_(self.final_layer.linear.bias, 0)
 
+        if self.use_long_res:
+            for lrc in self.long_res:
+                nn.init.zeros_(lrc.linear.weight)
+                nn.init.zeros_(lrc.linear.bias)
+
     def unpatchify(self, x, p):
-        """
-        x: (N, T, patch_size**2 * C)
-        imgs: (N, H, W, C)
-        """
         c = self.out_channels
         h = w = int(x.shape[1] ** 0.5)
-        assert h * w == x.shape[1]
-
         x = x.reshape(shape=(x.shape[0], h, w, p, p, c))
         x = torch.einsum('nhwpqc->nchpwq', x)
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
     def forward(self, x, t, y):
-        """
-        x: (N, C, H, W)
-        t: (N,)
-        y: (N,)
-        """
-        # class and time embeddings
-        t_emb = self.t_embedder(t)
-        y_emb = self.y_embedder(y)
-        c = t_emb + y_emb
-
-        # forward JiT
-        x = self.x_embedder(x)
-        x += self.pos_embed # [B, L, D]
-
-        # === *要点* 扩展流 ===
-        '''
-        在finetune模式下，
-        expand_fn 的设计非常简单：
-        它只是将输入 x 重复 self.num_streams 次，并且除以 self.num_streams 来保持数值稳定。
-        这里除以 self.num_streams 是因为 reduce_fn 是一个求和操作，如果不除以流数，求和后的值会放大 self.num_streams 倍，导致数值不稳定。
-        reduce_fn 则是一个简单的求和操作，将多个流的表示聚合回一个表示，保持与原始 JiT 输出相同的形状。
-        这里mhcv2的get_expand_reduce_stream_functions在这里和我的实现有所不同
-        我的做法class FinetuneExpand(nn.Module):
-        mhcv2的做法def get_expand_reduce_stream_functions(
-        这里我选择sum而不是mean的原因是：1：更符合 mHC 能量守恒理论 2：Sum 操作在反向传播时，梯度是 1，Mean 操作在反向传播时，梯度是1/n
-        '''
+        x = self.x_embedder(x) + self.pos_embed
+        c = self.t_embedder(t) + self.y_embedder(y, self.training)
+        y_emb = self.y_embedder(y, self.training)
+        
+        if self.in_context_len > 0:
+            in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
+            in_context_tokens += self.in_context_posemb
+            x = torch.cat([in_context_tokens, x], dim=1)
+        
         x = self.expand_fn(x) 
 
+        n_lrc = len(self.blocks) // 2
+        early_feats = []
+
         for i, block in enumerate(self.blocks):
-            # 1. In-context 拼接逻辑 (保持不变，在计算 Block 之前处理)
-            # === *要点* In-context拼接 序列中间插入上下文信息===
             if self.in_context_len > 0 and i == self.in_context_start:
                 in_context_tokens = y_emb.unsqueeze(1).repeat(1, self.in_context_len, 1)
                 in_context_tokens += self.in_context_posemb
-                
-                # === 配合多流：扩展 In-context tokens ===
                 in_context_tokens = self.expand_fn(in_context_tokens)
                 x = torch.cat([in_context_tokens, x], dim=1)
             
+            if self.use_long_res and i >= n_lrc:
+                j = len(self.blocks) - 1 - i
+                if 0 <= j < len(early_feats):
+                    x_mean = x.mean(dim=-2) 
+                    if early_feats[j].shape[1] != x_mean.shape[1]:
+                        f_early = early_feats[j]
+                        f_late = x_mean[:, self.in_context_len:]
+                        x_new_late = self.long_res[j](f_early, f_late)
+                        x_new = x_mean.clone()
+                        x_new[:, self.in_context_len:] = x_new_late
+                    else:
+                        x_new = self.long_res[j](early_feats[j], x_mean)
+                    
+                    # 算出增量(delta)后扩增回多流
+                    delta = (x_new - x_mean).unsqueeze(-2)
+                    x = x + delta
+
             # 2. 确定当前层使用的旋转位置编码 (RoPE)
             current_rope = self.feat_rope if i < self.in_context_start else self.feat_rope_incontext
 
@@ -1182,6 +999,10 @@ class JiT(nn.Module):
             else:
                 # 正常模式 (或评测模式)
                 x = block(x, c, current_rope)
+
+            # --- [新增] LRC 特征收集 (针对前半段层) ---
+            if self.use_long_res and i < n_lrc:
+                early_feats.append(x.mean(dim=-2))
 
         # 4. 循环结束后，切片还原 (移除 In-context tokens)
         if self.in_context_len > 0:
