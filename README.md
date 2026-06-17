@@ -3,9 +3,6 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv%20paper-2511.13720-b31b1b.svg)](https://arxiv.org/abs/2511.13720)&nbsp;
 
-<p align="center">
-  <img src="demo/visual.jpg" width="100%">
-</p>
 
 This repository builds upon the PyTorch/GPU re-implementation of the paper [Back to Basics: Let Denoising Generative Models Denoise](https://arxiv.org/abs/2511.13720) (JiT), extending it with Manifold-Constrained Hyper-Connections (mHC) and Long Residual Connections (LRC) for advanced fine-tuning and diverse representation learning.
 
