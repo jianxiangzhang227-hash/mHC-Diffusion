@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+# from model_jit_finetune import JiT_models
+# from model_jit_ft_condition_t import JiT_models
 from model import JiT_models
 import copy
 
@@ -15,10 +17,10 @@ class Denoiser(nn.Module):
             num_classes=args.class_num,
             attn_drop=args.attn_dropout,
             proj_drop=args.proj_dropout,
-            finetune_mode=getattr(args, 'finetune', False),
-            num_streams=getattr(args, 'num_streams', 4),
-            fix_hres_identity=getattr(args, 'fix_hres_identity', False),
-            num_fracs=getattr(args, 'num_fracs', 1),
+            finetune_mode=getattr(args, 'finetune', False), # <--- 获取外部传入的标志
+            num_streams=getattr(args, 'num_streams', 4), # <--- 添加这行，把参数传给 JiT
+            fix_hres_identity=getattr(args, 'fix_hres_identity', False) ,# <--- 新增这行
+            num_fracs=getattr(args, 'num_fracs', 1),  # <--- 必须新增这一行
             use_long_res=getattr(args, 'use_long_res', False),
         )
         self.img_size = args.img_size
@@ -82,7 +84,7 @@ class Denoiser(nn.Module):
             stepper = self._heun_step
         else:
             raise NotImplementedError
-        # Initialize snapshot storage
+        # ---- 新增：初始化快照存储 ----
         self.mhc_snapshot_first = None
         self.mhc_snapshot_middle = None
         self.mhc_snapshot_last = None
@@ -92,7 +94,7 @@ class Denoiser(nn.Module):
             t = timesteps[i]
             t_next = timesteps[i + 1]
             z = stepper(z, t, t_next, labels)
-            # Save snapshots at 1st and middle steps
+            # ---- 新增：在第1步、中间步后保存快照 ----
             if i == 0:
                 self.mhc_snapshot_first = self._get_complete_step_snapshot()
             if i == mid_step:
@@ -139,6 +141,9 @@ class Denoiser(nn.Module):
     @torch.no_grad()
     def update_ema(self):
         source_params = list(self.parameters())
+        
+        # 优化：只对 requires_grad=True 的参数（即 mHC 参数）执行 EMA 计算
+        # 因为冻结的基础模型权重永远不更新，执行 EMA 是无意义的算力浪费
         for targ, src in zip(self.ema_params1, source_params):
             if src.requires_grad:
                 targ.detach().mul_(self.ema_decay1).add_(src, alpha=1 - self.ema_decay1)
@@ -152,11 +157,12 @@ class Denoiser(nn.Module):
         snapshot = {}
         for i, block in enumerate(self.net.blocks):
             for name, mhc in [("mhc_attn", block.mhc_attn), ("mhc_mlp", block.mhc_mlp)]:
+                # 必须包含这些属性
                 attrs = [
                     "last_alpha_pre_static", "last_dynamic_alpha_adj", "last_alpha_pre",
                     "last_alpha_residual_static", "last_alpha_residual", 
                     "last_beta_post_static", "last_dynamic_beta_adj", "last_beta_post",
-                    "last_full_residuals", "last_input_residuals"
+                    "last_full_residuals", "last_input_residuals" # <--- 必须有这两个
                 ]
                 for attr in attrs:
                     val = getattr(mhc, attr, None)
