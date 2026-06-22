@@ -49,8 +49,8 @@ main.py \
 --proj_dropout 0.0 \
 --P_mean -0.8 --P_std 0.8 \
 --img_size 256 --noise_scale 1.0 \
---batch_size 64 --blr 2e-4 \
---use_muon --muon_lr 0.01 \
+--batch_size 64 --blr 2e-5 \
+--use_muon --muon_lr 0.001 \
 --epochs 100 --warmup_epochs 2 \
 --gen_bsz 64 --num_images 50000 \
 --cfg 3.0 --interval_min 0.1 --interval_max 1.0 \
