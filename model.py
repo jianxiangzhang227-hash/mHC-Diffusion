@@ -655,13 +655,14 @@ class LongResidualConnection(nn.Module):
         super().__init__()
         self.norm = nn.LayerNorm(hidden_size * 2)
         self.linear = nn.Linear(hidden_size * 2, hidden_size, bias=True)
-        nn.init.zeros_(self.linear.weight)
+        self.gamma = nn.Parameter(torch.zeros(1))
+        nn.init.xavier_uniform_(self.linear.weight)
         nn.init.zeros_(self.linear.bias)
 
     def forward(self, f_early: torch.Tensor, f_late: torch.Tensor) -> torch.Tensor:
         # f_early, f_late: (B, L, D)
         combined = torch.cat([f_early, f_late], dim=-1)
-        return f_late + self.linear(self.norm(combined))
+        return f_late + self.gamma * self.linear(self.norm(combined))
 
 
 class BottleneckPatchEmbed(nn.Module):
