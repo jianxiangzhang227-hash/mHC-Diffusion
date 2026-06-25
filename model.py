@@ -651,18 +651,35 @@ class LongResidualConnection(nn.Module):
     mean-stream feature into a later block's input. Linear is zero-init so
     connection is identity at init.
     """
-    def __init__(self, hidden_size: int):
+    def __init__(self, hidden_size: int, bottleneck_dim: int = 128):
         super().__init__()
-        self.norm = nn.LayerNorm(hidden_size * 2)
-        self.linear = nn.Linear(hidden_size * 2, hidden_size, bias=True)
-        self.gamma = nn.Parameter(torch.zeros(1))
-        nn.init.xavier_uniform_(self.linear.weight)
-        nn.init.zeros_(self.linear.bias)
+        self.norm = nn.LayerNorm(hidden_size)
+        
+        # 轻量级特征提取器：将早期特征降维再升维，过滤噪声，压缩参数
+        self.proj = nn.Sequential(
+            nn.Linear(hidden_size, bottleneck_dim),
+            nn.SiLU(),
+            nn.Linear(bottleneck_dim, hidden_size)
+        )
+        # ReZero初始化：确保不破坏原始特征
+        nn.init.zeros_(self.proj[-1].weight)
+        nn.init.zeros_(self.proj[-1].bias)
 
-    def forward(self, f_early: torch.Tensor, f_late: torch.Tensor) -> torch.Tensor:
-        # f_early, f_late: (B, L, D)
-        combined = torch.cat([f_early, f_late], dim=-1)
-        return f_late + self.gamma * self.linear(self.norm(combined))
+        # 时间步自适应门控
+        self.gamma_predictor = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 1)
+        )
+        nn.init.zeros_(self.gamma_predictor[-1].weight)
+        nn.init.zeros_(self.gamma_predictor[-1].bias)
+
+    def forward(self, f_early: torch.Tensor, f_late: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        # f_early, f_late: (B, L, D), c: (B, D)
+        # 只提取 f_early 的有效信息，不再暴力拼接
+        feat = self.proj(self.norm(f_early))
+        # 根据当前去噪步长动态控制注入量
+        gamma = self.gamma_predictor(c).unsqueeze(1)
+        return f_late + gamma * feat
 
 
 class BottleneckPatchEmbed(nn.Module):
@@ -1149,11 +1166,11 @@ class JiT(nn.Module):
                         f_early = early_feats[j]
                         f_late = x_mean[:, self.in_context_len:]
                         
-                        x_new_late = self.long_res[j](f_early, f_late)
+                        x_new_late = self.long_res[j](f_early, f_late, c)
                         x_new = x_mean.clone()
                         x_new[:, self.in_context_len:] = x_new_late
                     else:
-                        x_new = self.long_res[j](early_feats[j], x_mean)
+                        x_new = self.long_res[j](early_feats[j], x_mean, c)
                     
                     # 算出增量(delta)后扩增回多流
                     delta = (x_new - x_mean).unsqueeze(-2)
