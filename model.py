@@ -644,43 +644,28 @@ from util.model_util import VisionRotaryEmbeddingFast, get_2d_sincos_pos_embed, 
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
-
 class LongResidualConnection(nn.Module):
-    """
-    DiverseDiT-style long residual connection that fuses an early block's
-    mean-stream feature into a later block's input. Linear is zero-init so
-    connection is identity at init.
-    """
-    def __init__(self, hidden_size: int, bottleneck_dim: int = 128):
+    def __init__(self, hidden_size: int):
         super().__init__()
-        self.norm = nn.LayerNorm(hidden_size)
+        # 全尺寸的特征拼接归一化
+        self.norm = nn.LayerNorm(hidden_size * 2)
+        # 庞大的全尺寸映射层
+        self.linear = nn.Linear(hidden_size * 2, hidden_size, bias=True)
         
-        # 轻量级特征提取器：将早期特征降维再升维，过滤噪声，压缩参数
-        self.proj = nn.Sequential(
-            nn.Linear(hidden_size, bottleneck_dim),
-            nn.SiLU(),
-            nn.Linear(bottleneck_dim, hidden_size)
-        )
-        # ReZero初始化：确保不破坏原始特征
-        nn.init.zeros_(self.proj[-1].weight)
-        nn.init.zeros_(self.proj[-1].bias)
+        # 【核心：真正的 ReZero 静态门控】
+        self.gamma = nn.Parameter(torch.zeros(1))
+        
+        # 【打破死锁的关键】保证 linear 层健康苏醒
+        nn.init.xavier_uniform_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
 
-        # 时间步自适应门控
-        self.gamma_predictor = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(hidden_size, 1)
-        )
-        nn.init.zeros_(self.gamma_predictor[-1].weight)
-        nn.init.zeros_(self.gamma_predictor[-1].bias)
-
-    def forward(self, f_early: torch.Tensor, f_late: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-        # f_early, f_late: (B, L, D), c: (B, D)
-        # 只提取 f_early 的有效信息，不再暴力拼接
-        feat = self.proj(self.norm(f_early))
-        # 根据当前去噪步长动态控制注入量
-        gamma = self.gamma_predictor(c).unsqueeze(1)
-        return f_late + gamma * feat
-
+    # 保留 c 的入参位置（防止外部调用报错），但在函数内不用它
+    def forward(self, f_early: torch.Tensor, f_late: torch.Tensor, c: torch.Tensor = None) -> torch.Tensor:
+        combined = torch.cat([f_early, f_late], dim=-1)
+        feat = self.linear(self.norm(combined))
+        
+        # 纯粹的标量控制，杜绝了一切维度放大效应
+        return f_late + self.gamma * feat
 
 class BottleneckPatchEmbed(nn.Module):
     """ Image to Patch Embedding
@@ -1084,6 +1069,23 @@ class JiT(nn.Module):
         for block in self.blocks:
             nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
             nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
+            
+            # Re-zero mHC modulations which were overwritten by _basic_init
+            if hasattr(block, 'mhc_attn'):
+                if block.mhc_attn.alpha_modulation is not None:
+                    nn.init.zeros_(block.mhc_attn.alpha_modulation[-1].weight)
+                    nn.init.zeros_(block.mhc_attn.alpha_modulation[-1].bias)
+                if getattr(block.mhc_attn, 'beta_modulation', None) is not None:
+                    nn.init.zeros_(block.mhc_attn.beta_modulation[-1].weight)
+                    nn.init.zeros_(block.mhc_attn.beta_modulation[-1].bias)
+                    
+            if hasattr(block, 'mhc_mlp'):
+                if block.mhc_mlp.alpha_modulation is not None:
+                    nn.init.zeros_(block.mhc_mlp.alpha_modulation[-1].weight)
+                    nn.init.zeros_(block.mhc_mlp.alpha_modulation[-1].bias)
+                if getattr(block.mhc_mlp, 'beta_modulation', None) is not None:
+                    nn.init.zeros_(block.mhc_mlp.beta_modulation[-1].weight)
+                    nn.init.zeros_(block.mhc_mlp.beta_modulation[-1].bias)
 
         # Zero-out output layers:
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].weight, 0)
@@ -1094,11 +1096,7 @@ class JiT(nn.Module):
 
         # Fix LRC zero-initialization which gets overwritten by _basic_init
         if self.use_long_res:
-            for lrc in self.long_res:
-                nn.init.zeros_(lrc.proj[-1].weight)
-                nn.init.zeros_(lrc.proj[-1].bias)
-                nn.init.zeros_(lrc.gamma_predictor[-1].weight)
-                nn.init.zeros_(lrc.gamma_predictor[-1].bias)
+
 
     def unpatchify(self, x, p):
         """
