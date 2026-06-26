@@ -1095,8 +1095,10 @@ class JiT(nn.Module):
         # Fix LRC zero-initialization which gets overwritten by _basic_init
         if self.use_long_res:
             for lrc in self.long_res:
-                nn.init.zeros_(lrc.linear.weight)
-                nn.init.zeros_(lrc.linear.bias)
+                nn.init.zeros_(lrc.proj[-1].weight)
+                nn.init.zeros_(lrc.proj[-1].bias)
+                nn.init.zeros_(lrc.gamma_predictor[-1].weight)
+                nn.init.zeros_(lrc.gamma_predictor[-1].bias)
 
     def unpatchify(self, x, p):
         """
