@@ -1070,22 +1070,20 @@ class JiT(nn.Module):
             nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
             nn.init.constant_(block.adaLN_modulation[-1].bias, 0)
             
-            # Re-zero mHC modulations which were overwritten by _basic_init
-            if hasattr(block, 'mhc_attn'):
-                if block.mhc_attn.alpha_modulation is not None:
-                    nn.init.zeros_(block.mhc_attn.alpha_modulation[-1].weight)
-                    nn.init.zeros_(block.mhc_attn.alpha_modulation[-1].bias)
-                if getattr(block.mhc_attn, 'beta_modulation', None) is not None:
-                    nn.init.zeros_(block.mhc_attn.beta_modulation[-1].weight)
-                    nn.init.zeros_(block.mhc_attn.beta_modulation[-1].bias)
-                    
-            if hasattr(block, 'mhc_mlp'):
-                if block.mhc_mlp.alpha_modulation is not None:
-                    nn.init.zeros_(block.mhc_mlp.alpha_modulation[-1].weight)
-                    nn.init.zeros_(block.mhc_mlp.alpha_modulation[-1].bias)
-                if getattr(block.mhc_mlp, 'beta_modulation', None) is not None:
-                    nn.init.zeros_(block.mhc_mlp.beta_modulation[-1].weight)
-                    nn.init.zeros_(block.mhc_mlp.beta_modulation[-1].bias)
+            # Re-zero mHC condition modulations which get overwritten by _basic_init
+            if hasattr(block, 'mhc_attn') and block.mhc_attn.alpha_modulation is not None:
+                nn.init.constant_(block.mhc_attn.alpha_modulation[-1].weight, 0)
+                nn.init.constant_(block.mhc_attn.alpha_modulation[-1].bias, 0)
+            if hasattr(block, 'mhc_attn') and block.mhc_attn.beta_modulation is not None:
+                nn.init.constant_(block.mhc_attn.beta_modulation[-1].weight, 0)
+                nn.init.constant_(block.mhc_attn.beta_modulation[-1].bias, 0)
+                
+            if hasattr(block, 'mhc_mlp') and block.mhc_mlp.alpha_modulation is not None:
+                nn.init.constant_(block.mhc_mlp.alpha_modulation[-1].weight, 0)
+                nn.init.constant_(block.mhc_mlp.alpha_modulation[-1].bias, 0)
+            if hasattr(block, 'mhc_mlp') and block.mhc_mlp.beta_modulation is not None:
+                nn.init.constant_(block.mhc_mlp.beta_modulation[-1].weight, 0)
+                nn.init.constant_(block.mhc_mlp.beta_modulation[-1].bias, 0)
 
         # Zero-out output layers:
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].weight, 0)
