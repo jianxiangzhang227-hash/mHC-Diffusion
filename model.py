@@ -1093,8 +1093,6 @@ class JiT(nn.Module):
         nn.init.constant_(self.final_layer.linear.bias, 0)
 
         # Fix LRC zero-initialization which gets overwritten by _basic_init
-        if self.use_long_res:
-
 
     def unpatchify(self, x, p):
         """
