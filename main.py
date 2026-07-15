@@ -267,10 +267,23 @@ def main(args):
     elif (not args.finetune) or args.full_finetune:
         # 如果是全量训练且没指定 jit_blr，默认跟随主 lr
         args.jit_lr = args.lr
+        
+    # --- 新增：Muon 学习率线性缩放 ---
+    # 保持与 AdamW 的缩放比例完全一致，避免大 batch size 时 Muon 相对 AdamW 变小导致欠拟合
+    base_muon_lr = args.muon_lr
+    base_jit_muon_lr = args.jit_muon_lr
+    
+    if base_muon_lr is not None:
+        args.muon_lr = base_muon_lr * eff_batch_size / 256
+    if base_jit_muon_lr is not None:
+        args.jit_muon_lr = base_jit_muon_lr * eff_batch_size / 256
 
-    print("Base lr: {:.2e}".format(args.lr * 256 / eff_batch_size))
-    print("Actual lr: {:.2e}".format(args.lr))
     print("Effective batch size: %d" % eff_batch_size)
+    print("Base lr (AdamW): {:.2e} -> Actual lr: {:.2e}".format(args.lr * 256 / eff_batch_size, args.lr))
+    if base_muon_lr is not None:
+        print("Base muon_lr (mHC): {:.2e} -> Actual muon_lr: {:.2e}".format(base_muon_lr, args.muon_lr))
+    if base_jit_muon_lr is not None:
+        print("Base muon_lr (JiT): {:.2e} -> Actual muon_lr: {:.2e}".format(base_jit_muon_lr, args.jit_muon_lr))
 
     # ========================================
     # 【关键顺序修复】
@@ -294,7 +307,13 @@ def main(args):
     # ===============================================
     # Step 1: 加载预训练权重（优先级最高）
     # ===============================================
-    checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
+    if args.resume:
+        if args.resume.endswith('.pth'):
+            checkpoint_path = args.resume
+        else:
+            checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth")
+    else:
+        checkpoint_path = None
     # --- [DEBUG START] ---
     if global_rank == 0:
         print(f"\n[RESUME DEBUG] args.resume value: '{args.resume}'")
@@ -643,6 +662,11 @@ def main(args):
     if len(pools['JiT_Muon']['params']) > 0:
         optimizers.append(Muon(pools['JiT_Muon']['params'], lr=args.jit_muon_lr, momentum=args.muon_momentum))
 
+    # --- [核心修复] 为每个 param_group 注入专属的 base_lr ---
+    for opt in optimizers:
+        for param_group in opt.param_groups:
+            param_group['base_lr'] = param_group['lr']
+
     optimizer = optimizers
 
     # --- 打印最终汇总报告 ---
@@ -691,7 +715,15 @@ def main(args):
                     
                     if local_group_count == ckpt_group_count:
                         try:
+                            # 提取当前的 base_lrs（这些是在上面刚刚按命令行参数算好的正确的基础学习率）
+                            base_lrs = [g.get('base_lr', args.lr) for g in local_opt.param_groups]
+                            
                             local_opt.load_state_dict(state_dict)
+                            
+                            # 将 base_lrs 重新注入回去，防止被 checkpoint 覆盖
+                            for g, blr in zip(local_opt.param_groups, base_lrs):
+                                g['base_lr'] = blr
+                                
                             print(f"  ✓ Matched & Loaded: Local Opt {i} <-> Ckpt State {state_idx} (Groups: {local_group_count})")
                             matched = True
                             break # 匹配成功，跳出内部循环

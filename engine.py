@@ -546,15 +546,13 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
             # Log separate learning rates for Muon + AdamW
             # --- [核心修复：鲁棒的 LR 记录逻辑] ---
             if isinstance(optimizer, list):
-                if len(optimizer) >= 2:
-                    # 模式：Muon + AdamW
-                    # 我们之前约定 Muon 永远在 index 0，AdamW 永远在末尾
-                    wandb_log_dict['train_muon_lr'] = optimizer[0].param_groups[0]["lr"]
-                    wandb_log_dict['train_adamw_lr'] = optimizer[-1].param_groups[0]["lr"]
-                else:
-                    # 模式：只有 1 个优化器（通常是 AdamW）
-                    # 此时它既是列表的第一个也是最后一个
-                    wandb_log_dict['train_adamw_lr'] = optimizer[0].param_groups[0]["lr"]
+                # 遍历所有优化器，通过类名精准匹配，避免顺序调换导致记录张冠李戴
+                for opt in optimizer:
+                    opt_name = type(opt).__name__
+                    if opt_name == "Muon":
+                        wandb_log_dict['train_muon_lr'] = opt.param_groups[0]["lr"]
+                    elif opt_name == "AdamW":
+                        wandb_log_dict['train_adamw_lr'] = opt.param_groups[0]["lr"]
             else:
                 # 兼容模式：非列表情况
                 wandb_log_dict['lr'] = optimizer.param_groups[0]["lr"]
@@ -619,6 +617,72 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None):
     assert args.num_images % class_num == 0, "Number of images per class must be the same"
     class_label_gen_world = np.arange(0, class_num).repeat(args.num_images // class_num)
     class_label_gen_world = np.hstack([class_label_gen_world, np.zeros(50000)])
+
+    # ==============================================================
+    # [性能分析 Profiling]: 在生成评测之前，跑一个纯净的 bs=1 性能测试
+    # ==============================================================
+    if local_rank == 0:
+        print("\n" + "="*60)
+        print("🚀 [PROFILING] Benchmarking Inference Performance (bs=1)")
+        dummy_label = torch.zeros(1, dtype=torch.long, device='cuda')
+        # 1. Warmup (避免冷启动、算子编译时间和 cuDNN 缓存常驻显存干扰)
+        print("   -> Warming up GPU for 3 runs...")
+        for _ in range(3):
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                _ = model_without_ddp.generate(dummy_label)
+        torch.cuda.synchronize()
+        
+        # 2. 稳态显存基线采集 (此时编译完成，常驻显存已固定)
+        torch.cuda.reset_peak_memory_stats()
+        base_vram_alloc = torch.cuda.memory_allocated() / (1024 ** 3)
+        
+        # 3. 严格延迟测试 (Latency)
+        print("   -> Measuring Latency over 5 runs...")
+        starter, ender = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        timings = []
+        for _ in range(5):
+            starter.record()
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                _ = model_without_ddp.generate(dummy_label)
+            ender.record()
+            torch.cuda.synchronize()
+            timings.append(starter.elapsed_time(ender))
+            
+        avg_time_ms = np.mean(timings)
+        std_time_ms = np.std(timings)
+        # 如果生成用了 50 步，单步耗时大约除以 50
+        steps = getattr(model_without_ddp, 'steps', 50)
+        
+        # 获取执行时的峰值显存
+        peak_vram_alloc = torch.cuda.max_memory_allocated() / (1024 ** 3)
+        
+        # 核心：计算纯前向传播产生的激活值显存（Activation VRAM）
+        activation_vram = peak_vram_alloc - base_vram_alloc
+        
+        # 核心：计算模型本身的纯权重显存（bfloat16=2 bytes）
+        total_params = sum(p.numel() for p in model_without_ddp.parameters())
+        pure_model_vram = (total_params * 2) / (1024 ** 3)
+        
+        # 【最终结论】：纯部署时的极限显存 = 纯权重 + bs=1的激活值
+        pure_inference_vram = pure_model_vram + activation_vram
+        
+        # 尝试获取 CPU 内存
+        import psutil
+        process = psutil.Process()
+        cpu_ram_gb = process.memory_info().rss / (1024 ** 3)
+        
+        print(f"   📊 [Metrics] Total Generation Latency (bs=1): {avg_time_ms:.2f} ± {std_time_ms:.2f} ms")
+        print(f"   📊 [Metrics] Average Step Latency (bs=1):     {(avg_time_ms/steps):.2f} ms/step")
+        print(f"   📊 [Metrics] CPU RAM Usage:                   {cpu_ram_gb:.3f} GB")
+        print(f"   🌟 [PAPER METRIC] Pure Model Weights VRAM:    {pure_model_vram:.3f} GB")
+        print(f"   🌟 [PAPER METRIC] bs=1 Activation VRAM:       {activation_vram:.3f} GB")
+        print(f"   🌟 [PAPER METRIC] TRUE Inference VRAM (bs=1): {pure_inference_vram:.3f} GB (Write this in paper!)")
+            
+        print("="*60 + "\n")
+        torch.cuda.reset_peak_memory_stats()  # 重置以便后续正常评测
+    
+    torch.distributed.barrier()
+    # ==============================================================
 
     # Store sample images for wandb logging
     sample_images = []
