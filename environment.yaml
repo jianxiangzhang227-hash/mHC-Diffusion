@@ -24,4 +24,6 @@ dependencies:
     - seaborn==0.12.2
     - pandas==1.5.3
     - peft
+    - pillow
+    - psutil
     - git+https://github.com/LTH14/torch-fidelity.git

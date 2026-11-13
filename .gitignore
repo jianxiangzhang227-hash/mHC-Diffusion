@@ -7,3 +7,33 @@ wandb/
 *.png
 *.svg
 wandb
+
+# Local experiments and generated files
+temp/
+outputs/
+output_dir/
+runs/
+logs/
+*.log
+*.wandb
+events.out.tfevents.*
+.vscode/
+.idea/
+.DS_Store
+environment-resolved.yaml
+requirements-resolved.txt
+
+# Local paper projects, backups, and credentials
+*.pdf
+*.tex
+*.bib
+*.zip
+DiT_mHC*/
+maintenance_backups/
+maintenance_work/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*
