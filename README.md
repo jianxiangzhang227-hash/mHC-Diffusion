@@ -1,6 +1,6 @@
 # Diff-mHC: Diffusion-adapted Manifold-Constrained Hyper-Connections
 
-Diff-mHC adapts manifold-constrained hyper-connections to diffusion Transformers, improving generation quality with minimal additional overhead. Our experiments evaluate pretrained JiT fine-tuning and SiT/REPA training from scratch on ImageNet.
+Diff-mHC adapts manifold-constrained hyper-connections to diffusion Transformers, improving generation quality with minimal additional overhead. This repository provides the JiT implementation and fine-tuning results on ImageNet.
 
 ## Overview
 
@@ -10,7 +10,7 @@ Diff-mHC combines three components:
 - **Diffusion-conditioned routing:** use timestep and class information to modulate input-dependent routing across denoising stages.
 - **Long-range shallow-feature guidance:** use shallow-layer features to guide routing in deeper blocks, complementing the current-state information.
 
-For JiT fine-tuning, the pretrained backbone is frozen and the newly introduced connection parameters are optimized. The paper also evaluates Diff-mHC on SiT with REPA, where representation alignment supervises intermediate features during training from scratch.
+For JiT fine-tuning, the pretrained backbone is frozen and the newly introduced connection parameters are optimized.
 
 **Available implementation:** this repository currently contains the JiT implementation, built on [Back to Basics: Let Denoising Generative Models Denoise](https://arxiv.org/abs/2511.13720). The installation, training, and evaluation commands below apply to JiT.
 
@@ -23,7 +23,6 @@ ImageNet results at **256 × 256**, as reported in the paper. Each baseline and 
 | JiT-B/16 | Fine-tuning | 3.63 | **3.36** | 262.4 | **266.4** |
 | JiT-L/16 | Fine-tuning | 2.44 | **2.24** | 283.6 | **293.8** |
 | JiT-H/16 | Fine-tuning | 1.90 | **1.87** | 297.9 | **300.5** |
-| SiT-B/2 + REPA | From scratch, 400K iterations | 27.50 | **24.24** | 56.03 | **61.62** |
 
 ## Dataset
 Download [ImageNet](http://image-net.org/download) and pass its training directory directly through `--data_path`. Use ImageFolder layout: `/path/to/imagenet/train/<class_name>/<image_file>`. The current entrypoint also constructs this dataset during evaluation, so evaluation requires a valid data directory.
